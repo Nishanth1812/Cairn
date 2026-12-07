@@ -26,10 +26,16 @@ export async function ensureRepoOnboarded(cwd: string, options: { stateDir?: str
   const db = openDatabase(stateDir);
   try {
     migrate(db);
+    const find = () => db.prepare('SELECT id FROM repositories WHERE lower(root_path) = lower(?)').get(rootPath) as { id: string } | undefined;
+    // Most session starts find the repo already registered: answer that without queueing behind an indexer for the write lock.
+    const known = find();
+    if (known) return { onboarded: false, reason: 'registered', id: known.id };
     const registration = db.transaction(() => {
-      const existing = db.prepare('SELECT id FROM repositories WHERE lower(root_path) = lower(?)').get(rootPath) as { id: string } | undefined;
+      const existing = find();
       if (existing) return { id: existing.id, created: false };
-      const id = randomUUID(), now = new Date().toISOString(), name = basename(rootPath);
+      const id = randomUUID(), now = new Date().toISOString(), taken = db.prepare('SELECT 1 FROM repositories WHERE display_name = ?');
+      let name = basename(rootPath);
+      for (let n = 2; taken.get(name); n++) name = `${basename(rootPath)}-${n}`;
       db.prepare('INSERT INTO repositories (id, root_path, display_name, created_at, last_seen_at) VALUES (?, ?, ?, ?, ?)').run(id, rootPath, name, now, now);
       return { id, created: true };
     }).immediate();

@@ -7,7 +7,7 @@ Top-level fields:
 - `adoption` — `{ percent, weftCalls, nativeCalls, nativeCallsObserved }`
   - `percent` — share of observed code lookups that went through Cairn Context: `weftCalls / (weftCalls + nativeCalls)`, rounded; `null` when native sweep counts are unavailable or there were no lookups
   - `weftCalls` — `search` and `context` calls
-  - `nativeCalls` — observed sweeps: `Grep`, `Glob`, grep/rg/find in Bash, and whole-file reads of large files. These counts require the opt-in `setup --tool-hints` PreToolUse hook; without it the value is `null` and `percent` is `null` when no native sweeps were observed. Ranged `Read`s are the intended follow-up to a search and are not counted.
+  - `nativeCalls` — observed sweeps: `Grep`, `Glob`, shell searches (grep, rg, find, Select-String) in Bash or PowerShell, and whole-file reads of large files. These counts require the opt-in `setup --tool-hints` PreToolUse hook; without it the value is `null` and `percent` is `null` when no native sweeps were observed. Ranged `Read`s are the intended follow-up to a search and are not counted.
   - `nativeCallsObserved` — whether any native sweep events were recorded. Native sweeps are observed only when the opt-in `--tool-hints` hook is installed, so adoption can be incomplete without it.
 - `toolTokens` — `{ calls, returned }` for `search` and `context`; `returned` is the estimated tokens of what the caller receives: the text the CLI prints (`formatSearch` / `formatContext`), or the JSON payload under `--json`
 - `promptHook` — `{ injections, returned }` for `hook_prompt`

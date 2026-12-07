@@ -201,7 +201,7 @@ export async function runCommand(args: string[], compactOutput = false): Promise
   if (group === 'hooks') {
     const options = { projectRoot: process.cwd(), home: process.env.HOME ?? process.env.USERPROFILE, global: args.includes('--global'), dryRun: args.includes('--dry-run') };
     // Calling node on the real CLI path skips the npm shim (~270ms per hook on Windows); --portable keeps plain `weft`.
-    if (sub === 'install') return { code: 0, data: await installClaudeHooks({ ...options, bin: args.includes('--portable') || !process.argv[1] ? 'cairn context' : `node "${realpathSync(resolve(process.argv[1])).replace(/\\/g, '/')}"` }) };
+    if (sub === 'install') return { code: 0, data: await installClaudeHooks({ ...options, toolHints: args.includes('--tool-hints'), bin: args.includes('--portable') || !process.argv[1] ? 'cairn context' : `node "${realpathSync(resolve(process.argv[1])).replace(/\\/g, '/')}"` }) };
     if (sub === 'uninstall') return { code: 0, data: await uninstallClaudeHooks(options) };
     fail('Use `cairn context hooks install|uninstall [--global] [--dry-run]`.', 2);
   }
@@ -326,7 +326,7 @@ export async function runCommand(args: string[], compactOutput = false): Promise
       // Tokens are counted on what the agent receives: the printed text, or the JSON payload under --json.
       const respond = <T>(data: T, shown: string, found: Array<{ path: string }> = [], omitted = 0): Result => {
         reportTiming('query_pack', performance.now() - queryStarted);
-        try { recordToolCall(db, { repoId: multi ? null : repos[0]!.id, tool: group, session, returnedTokens: estimateTokens(compactOutput ? shown : JSON.stringify(data)), ms: null, query: redactSafe(query), paths: multi ? undefined : [...new Set(found.map((item) => item.path))] }); }
+        try { recordToolCall(db, { repoId: multi ? null : repos[0]!.id, tool: group, session, returnedTokens: estimateTokens(compactOutput ? shown : JSON.stringify(data)), ms: Math.round(performance.now() - queryStarted), query: redactSafe(query), paths: multi ? undefined : [...new Set(found.map((item) => item.path))] }); }
         catch (error) { if (isStorageError(error)) throw storageFailure(paths.state, error, 64 * 1024); /* Other telemetry failures must not interrupt the session. */ }
         const warnings = [...indexingNotices, ...(omitted ? [`${omitted} more results omitted (raise --limit or --budget)`] : [])];
         return { code: 0, data, ...(warnings.length ? { warnings } : {}) };

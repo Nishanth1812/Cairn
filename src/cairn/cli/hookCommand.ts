@@ -34,7 +34,7 @@ export async function runHookCommand(event: string | undefined): Promise<{ code:
       const { hookStateDir, runCheckpointHook } = await import('../hooks/claude.js');
       await runCheckpointHook({ stateDir: hookStateDir() });
       return '';
-    }, 400);
+    });
     if (data === undefined) await logFailure(new Error(`Hook timed out: ${event} in ${process.cwd()}${input.tool ? `, ${input.tool}` : ''}`));
     return { code: 0, data: data || undefined };
   } catch (error) { await logFailure(error); return { code: 0 }; }

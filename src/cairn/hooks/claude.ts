@@ -31,7 +31,7 @@ const realGitState: GitState = (() => {
   const load = (root: string) => {
     let hit = cache.get(root);
     if (!hit) {
-      hit = runGit(root, ['status', '--porcelain=v2', '--branch', '-z', '--untracked-files=all'], { timeoutMs: 300 }).then((result) => {
+      hit = runGit(root, ['status', '--porcelain=v2', '--branch', '-z', '--untracked-files=all'], { timeoutMs: 1500 }).then((result) => {
         if (result.exitCode !== 0) return null;
         const staged: string[] = [], unstaged: string[] = [], untracked: string[] = [];
         let branch = 'HEAD', head: string | null = null;
@@ -116,7 +116,7 @@ export async function runSessionStartHook(options: { cwd?: string; stateDir: str
       while (estimateTokens(output) > 400) { output = lines.slice(0, -1).join('\n') + '\n' + lines.at(-1); if (lines.length <= 1) break; lines.splice(1, 1); }
       return redactSafe(output);
     } finally { db.close(); }
-  }, options.budgetMs ?? 430, options.budgetMs ?? 499).catch(() => undefined);
+  }, options.budgetMs, options.budgetMs).catch(() => undefined);
   return typeof result === 'string' ? result : '';
 }
 
@@ -143,7 +143,7 @@ export async function runCheckpointHook(options: { cwd?: string; stateDir: strin
         saveCheckpoint(db, { taskId: task.id, workingTreeFingerprint: fingerprint, revision: headId, objective: '', status: 'active', findings: [], decisions: [details], verification: verification ? [{ command: verification.command, result: verification.exitCode === 0 ? 'passed' : `failed (exit ${verification.exitCode})`, at: verification.ranAt }] : [], nextAction: '' });
       } finally { db.close(); }
     } catch (error) { await logHookFailure(options.stateDir, error); }
-  }, options.budgetMs ?? 430, options.budgetMs ?? 499);
+  }, options.budgetMs, options.budgetMs);
 }
 
 export async function logHookFailure(stateDir: string, error: unknown): Promise<void> {
@@ -161,7 +161,7 @@ export async function logHookFailure(stateDir: string, error: unknown): Promise<
 }
 
 type Settings = { hooks?: Partial<Record<Event, Array<{ matcher?: string; hooks?: Array<Record<string, unknown>> }>>>; [key: string]: unknown };
-function hookEntry(event: Event, bin: string) { return { matcher: event === 'PreToolUse' ? 'Bash|Grep|Glob|Read' : '', hooks: [{ type: 'command', command: `${bin} hook ${event === 'SessionStart' ? 'session-start' : event === 'UserPromptSubmit' ? 'user-prompt-submit' : event === 'PreToolUse' ? 'pre-tool-use' : event === 'Stop' ? 'stop' : 'pre-compact'} # ${MARKER}` }] }; }
+function hookEntry(event: Event, bin: string) { return { matcher: event === 'PreToolUse' ? 'Bash|PowerShell|Grep|Glob|Read' : '', hooks: [{ type: 'command', command: `${bin} hook ${event === 'SessionStart' ? 'session-start' : event === 'UserPromptSubmit' ? 'user-prompt-submit' : event === 'PreToolUse' ? 'pre-tool-use' : event === 'Stop' ? 'stop' : 'pre-compact'} # ${MARKER}` }] }; }
 function isWeftHook(hook: Record<string, unknown>) { return typeof hook.command === 'string' && hook.command.includes(`# ${MARKER}`); }
 export async function installClaudeHooks(options: { projectRoot?: string; home?: string; global?: boolean; dryRun?: boolean; bin?: string; toolHints?: boolean } = {}) {
   const path = options.global ? join(options.home ?? homedir(), '.claude', 'settings.json') : join(options.projectRoot ?? process.cwd(), '.claude', 'settings.json');

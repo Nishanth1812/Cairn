@@ -72,8 +72,8 @@ const MAX_ADVISORIES = 2;
 // Binary files are not text lookups: Cairn Context cannot search them, and opening a screenshot is not a sweep.
 const BINARY_FILE = /\.(?:png|jpe?g|gif|webp|bmp|ico|svg|pdf)$/i;
 
-// A Bash command that searches files: grep, rg, ag or find as its first word of a command, after an optional sudo or xargs. A pipe filter ("npm test | grep fail") is not a search.
-const BASH_SEARCH = /^(?:(?:sudo|xargs)\s+)?(?:e?grep|fgrep|rg|ag|find)(?=\s|$)/;
+// A shell command that searches files: grep, rg, ag, find, findstr or Select-String as the first word of a command (after an optional sudo or xargs), or a file listing piped into Select-String. A pipe filter ("npm test | grep fail") is not a search.
+const BASH_SEARCH = /^(?:(?:sudo|xargs)\s+)?(?:e?grep|fgrep|rg|ag|find|findstr|Select-String|sls|(?:Get-ChildItem|gci)\b[^|]*\|\s*(?:Select-String|sls))(?=\s|$)/;
 export function isBashSearch(command: string): boolean {
   return command.split(/&&|\|\||;|\n|\(/).some((segment) => BASH_SEARCH.test(segment.trim()));
 }
@@ -100,11 +100,12 @@ export function searchesOutsideRepo(command: string, cwd: string, root: string |
 }
 
 const BASH_SEARCH_TOOL = 'Bash-search';
+const isShell = (tool?: string) => tool === 'Bash' || tool === 'PowerShell';
 // A whole-file read of a large file is counted separately for adoption statistics.
 const WHOLE_READ_TOOL = 'Read-whole';
 const SWEEP_TOOLS = ['Grep', 'Glob', BASH_SEARCH_TOOL, WHOLE_READ_TOOL];
 
-const ADVISORY = 'Cairn can answer this: cairn context "<question>" (ranked, token-budgeted). Use grep/read freely for exact strings.';
+const ADVISORY = 'Use Cairn for this: cairn context "<question>" returns ranked code in one call, and cairn context search "<term>" --exact lists every literal match. Grep/Read stay right for a file and lines you already know.';
 const hasWildcard = (path: string) => /[*?{}\[\]]/.test(path);
 
 async function exactFilePath(path: string | undefined, cwd: string): Promise<boolean> {
@@ -117,7 +118,7 @@ async function isBroadSweep(options: { cwd: string; tool?: string; command: stri
   if (options.tool === 'Read') return whole;
   if (options.tool === 'Grep') return !await exactFilePath(options.path, options.cwd);
   if (options.tool === 'Glob') return hasWildcard(options.pattern ?? '') || !await exactFilePath(options.pattern, options.cwd);
-  if (options.tool !== 'Bash' || !isBashSearch(options.command) || searchesOutsideRepo(options.command, options.cwd, root)) return false;
+  if (!isShell(options.tool) || !isBashSearch(options.command) || searchesOutsideRepo(options.command, options.cwd, root)) return false;
   const segments = options.command.split(/&&|\|\||;|\n|\(/).map((segment) => segment.trim()).filter((segment) => BASH_SEARCH.test(segment));
   for (const segment of segments) {
     const tokens = (segment.split('|')[0]!.match(/"[^"]*"|'[^']*'|\S+/g) ?? []).filter((token) => !/^\d*[<>&]/.test(token));
@@ -139,7 +140,7 @@ export async function runReadNudge(options: { cwd?: string; stateDir: string; fi
   const size = options.tool === 'Read' && !binary && !options.ranged && options.filePath && !lockOrMinified ? await stat(resolve(cwd, options.filePath)).then((info) => (info.isFile() ? info.size : 0), () => 0) : 0;
   const whole = size >= LARGE_READ_BYTES;
   const root = await hookGitRoot(cwd);
-  const lookup = options.tool === 'Bash' ? (isBashSearch(command) && !searchesOutsideRepo(command, resolve(options.cwd ?? process.cwd()), root) ? BASH_SEARCH_TOOL : undefined)
+  const lookup = isShell(options.tool) ? (isBashSearch(command) && !searchesOutsideRepo(command, resolve(options.cwd ?? process.cwd()), root) ? BASH_SEARCH_TOOL : undefined)
     : options.tool === 'Read' ? (binary ? undefined : whole ? WHOLE_READ_TOOL : 'Read')
       : options.tool === 'Grep' || options.tool === 'Glob' ? options.tool : undefined;
   const sweep = lookup !== undefined && SWEEP_TOOLS.includes(lookup);

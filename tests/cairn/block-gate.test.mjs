@@ -121,6 +121,6 @@ test('default re-run removes old Cairn hooks, preserves foreign hooks, and dry-r
   execFileSync('node', ['--no-warnings', BIN, 'setup', '--harness', 'claude-code', '--tool-hints'], { cwd: repo, env, encoding: 'utf8' });
   cleaned = JSON.parse(readFileSync(settingsPath, 'utf8'));
   assert.deepEqual(Object.keys(cleaned.hooks).sort(), ['PreCompact', 'PreToolUse', 'SessionStart', 'Stop', 'UserPromptSubmit'].sort());
-  assert.equal(cleaned.hooks.PreToolUse.find((entry) => entry.hooks.some((hook) => hook.command.includes('# weft-hook'))).matcher, 'Bash|Grep|Glob|Read');
+  assert.equal(cleaned.hooks.PreToolUse.find((entry) => entry.hooks.some((hook) => hook.command.includes('# weft-hook'))).matcher, 'Bash|PowerShell|Grep|Glob|Read');
   assert.ok(cleaned.hooks.PreToolUse[0].hooks.some((hook) => hook.command === 'other-tool # foreign'));
 });
