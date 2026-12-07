@@ -25,7 +25,7 @@ export function searchChunks(db: Database.Database, repoId: string, query: strin
     )
     SELECT path, startLine, endLine, safeText, rank,
       COALESCE((SELECT MAX((SELECT COUNT(*) FROM edges e WHERE e.target_symbol_id = s.id)) FROM symbols s WHERE s.file_id = top.fileId AND s.start_line BETWEEN top.startLine AND top.endLine), 0) AS referenceCount,
-      COALESCE((SELECT group_concat(name, char(31)) FROM symbols s WHERE s.file_id = top.fileId), '') AS symbolNames
+      COALESCE((SELECT group_concat(name, char(31)) FROM symbols s WHERE s.file_id = top.fileId AND s.start_line <= top.endLine AND s.end_line >= top.startLine), '') AS symbolNames
     FROM top
     ORDER BY rank ASC, path ASC, startLine ASC
   `).all(match, repoId, state.active_generation, Math.floor(limit)) as Array<{

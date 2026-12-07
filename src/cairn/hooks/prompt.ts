@@ -68,23 +68,35 @@ export async function runPromptHook(options: { cwd?: string; stateDir: string; p
 }
 
 const LARGE_READ_BYTES = 32 * 1024;
-const MAX_ADVISORIES = 2;
+const MAX_ADVISORIES = 5;
 // Binary files are not text lookups: Cairn Context cannot search them, and opening a screenshot is not a sweep.
 const BINARY_FILE = /\.(?:png|jpe?g|gif|webp|bmp|ico|svg|pdf)$/i;
 
 // A shell command that searches files: grep, rg, ag, find, findstr or Select-String as the first word of a command (after an optional sudo or xargs), or a file listing piped into Select-String. A pipe filter ("npm test | grep fail") is not a search.
 const BASH_SEARCH = /^(?:(?:sudo|xargs)\s+)?(?:e?grep|fgrep|rg|ag|find|findstr|Select-String|sls|(?:Get-ChildItem|gci)\b[^|]*\|\s*(?:Select-String|sls))(?=\s|$)/;
+// Shell separators inside quotes are part of a pattern: grep -E "a|b" file.ts is one command on one file.
+function splitOutsideQuotes(command: string, separator: RegExp): string[] {
+  const masked = command.replace(/"(?:\\.|[^"\\])*"|'[^']*'/g, (quoted) => '_'.repeat(quoted.length));
+  const parts: string[] = [];
+  let from = 0;
+  for (const match of masked.matchAll(separator)) { parts.push(command.slice(from, match.index)); from = match.index + match[0].length; }
+  parts.push(command.slice(from));
+  return parts;
+}
+const commandsIn = (command: string) => splitOutsideQuotes(command, /&&|\|\||;|\n|\(/g).map((segment) => segment.trim());
+const beforePipe = (segment: string) => splitOutsideQuotes(segment, /\|/g)[0]!;
+
 export function isBashSearch(command: string): boolean {
-  return command.split(/&&|\|\||;|\n|\(/).some((segment) => BASH_SEARCH.test(segment.trim()));
+  return commandsIn(command).some((segment) => BASH_SEARCH.test(segment));
 }
 
 // "grep -c FAILED /tmp/test.log": a search whose file arguments all lie outside the repo is not a code search Cairn Context could have answered.
 export function searchesOutsideRepo(command: string, cwd: string, root: string | null): boolean {
   if (!root) return false;
-  const segments = command.split(/&&|\|\||;|\n|\(/).map((segment) => segment.trim()).filter((segment) => BASH_SEARCH.test(segment));
+  const segments = commandsIn(command).filter((segment) => BASH_SEARCH.test(segment));
   return segments.length > 0 && segments.every((segment) => {
     // Words up to the first pipe, without redirections: `grep x file.log | head` searches only file.log.
-    const tokens = (segment.split('|')[0]!.match(/"[^"]*"|'[^']*'|\S+/g) ?? []).filter((token) => !/^\d*[<>&]/.test(token));
+    const tokens = (beforePipe(segment).match(/"[^"]*"|'[^']*'|\S+/g) ?? []).filter((token) => !/^\d*[<>&]/.test(token));
     const grepLike = /^(?:(?:sudo|xargs)\s+)?(?:e?grep|fgrep|rg|ag)(?=\s|$)/.test(segment);
     // find takes its paths before the first expression; grep, rg and ag take the pattern first, then paths, with flags anywhere.
     // `-e PATTERN` and flag values (`-A 3`) read as extra operands, which can only keep a search gated, never exempt one.
@@ -105,7 +117,19 @@ const isShell = (tool?: string) => tool === 'Bash' || tool === 'PowerShell';
 const WHOLE_READ_TOOL = 'Read-whole';
 const SWEEP_TOOLS = ['Grep', 'Glob', BASH_SEARCH_TOOL, WHOLE_READ_TOOL];
 
-const ADVISORY = 'Use Cairn for this: cairn context "<question>" returns ranked code in one call, and cairn context search "<term>" --exact lists every literal match. Grep/Read stay right for a file and lines you already know.';
+const KEEP_NATIVE = 'Grep/Read stay right for files and lines you already know.';
+/** The pattern a search was about to look for, when it can be quoted back safely. */
+function searchedFor(tool: string | undefined, command: string, pattern: string | undefined): string | undefined {
+  const shell = command.match(/-Pattern\s+(?:"([^"]*)"|'([^']*)'|([^\s|;]+))/) ?? command.match(/\b(?:e?grep|fgrep|rg|ag|findstr|Select-String|sls)\s+(?:-[\w=*.'"-]*\s+(?:\d+\s+)?)*(?:"((?:\\.|[^"\\])*)"|'([^']*)'|([^\s|<>;&-][^\s|<>;&]*))/);
+  const term = tool === 'Grep' ? pattern : isShell(tool) ? shell?.slice(1).find((group) => group !== undefined) : undefined;
+  if (!term || !/^[^"`$\r\n]{1,80}$/.test(term)) return undefined;
+  const converted = term.replaceAll('\\|', '|');
+  try { new RegExp(converted); } catch { return undefined; } // grep's basic syntax allows what a regex rejects, such as "split("
+  return converted;
+}
+const advisory = (term: string | undefined) => term
+  ? `Use Cairn for this: cairn context search "${term}" --regex lists every match with file and line, and cairn context "<question>" returns ranked code. ${KEEP_NATIVE}`
+  : `Use Cairn for this: cairn context "<question>" returns ranked code in one call, and cairn context search "<term>" --exact lists every literal match. ${KEEP_NATIVE}`;
 const hasWildcard = (path: string) => /[*?{}\[\]]/.test(path);
 
 async function exactFilePath(path: string | undefined, cwd: string): Promise<boolean> {
@@ -119,9 +143,9 @@ async function isBroadSweep(options: { cwd: string; tool?: string; command: stri
   if (options.tool === 'Grep') return !await exactFilePath(options.path, options.cwd);
   if (options.tool === 'Glob') return hasWildcard(options.pattern ?? '') || !await exactFilePath(options.pattern, options.cwd);
   if (!isShell(options.tool) || !isBashSearch(options.command) || searchesOutsideRepo(options.command, options.cwd, root)) return false;
-  const segments = options.command.split(/&&|\|\||;|\n|\(/).map((segment) => segment.trim()).filter((segment) => BASH_SEARCH.test(segment));
+  const segments = commandsIn(options.command).filter((segment) => BASH_SEARCH.test(segment));
   for (const segment of segments) {
-    const tokens = (segment.split('|')[0]!.match(/"[^"]*"|'[^']*'|\S+/g) ?? []).filter((token) => !/^\d*[<>&]/.test(token));
+    const tokens = (beforePipe(segment).match(/"[^"]*"|'[^']*'|\S+/g) ?? []).filter((token) => !/^\d*[<>&]/.test(token));
     const grepLike = /^(?:(?:sudo|xargs)\s+)?(?:e?grep|fgrep|rg|ag)(?=\s|$)/.test(segment);
     const words = tokens.slice(1).filter((token) => !token.startsWith('-'));
     const paths = grepLike ? words.slice(1) : words.slice(0, Math.max(0, words.findIndex((token) => /^[-!(]/.test(token)) < 0 ? words.length : words.findIndex((token) => /^[-!(]/.test(token))));
@@ -131,7 +155,7 @@ async function isBroadSweep(options: { cwd: string; tool?: string; command: stri
   return false;
 }
 
-/** PreToolUse records native lookup telemetry and may offer two optional, per-session hints in indexed repos. */
+/** PreToolUse records native lookup telemetry and may offer a few optional, per-session hints in indexed repos. */
 export async function runReadNudge(options: { cwd?: string; stateDir: string; filePath?: string; path?: string; pattern?: string; ranged?: boolean; tool?: string; command?: string; session?: string }): Promise<string> {
   const command = options.command ?? '';
   const cwd = resolve(options.cwd ?? process.cwd());
@@ -149,15 +173,16 @@ export async function runReadNudge(options: { cwd?: string; stateDir: string; fi
   const relativeRead = options.tool === 'Read' && options.filePath && root ? relative(root, resolve(options.cwd ?? process.cwd(), options.filePath)).split(sep).join('/') : '';
   const readPaths = relativeRead && !relativeRead.startsWith('..') ? [relativeRead] : undefined;
   const db = openDatabase(options.stateDir);
-  let advisory = false;
+  const term = sweep ? searchedFor(options.tool, command, options.pattern) : undefined;
+  let hint = false;
   try {
     migrate(db); // the hook can run before any CLI command has migrated this database
     const repoId = root ? repoFor(db, root)?.id ?? null : null;
-    if (lookup && root && (repoId || sweep)) { try { recordToolCall(db, { repoId, tool: lookup, session: options.session ?? null, returnedTokens: 0, ms: null, paths: readPaths }); } catch { /* Telemetry must not interrupt the session. */ } }
+    if (lookup && root && (repoId || sweep)) { try { recordToolCall(db, { repoId, tool: lookup, session: options.session ?? null, returnedTokens: 0, ms: null, paths: readPaths, query: term === undefined ? undefined : redactSafe(term) }); } catch { /* Telemetry must not interrupt the session. */ } }
     if (broad && options.session && repoId) {
       const indexed = (db.prepare('SELECT active_generation AS generation FROM repo_index_state WHERE repo_id = ?').get(repoId) as { generation: number | null } | undefined)?.generation;
       if (indexed != null) {
-        advisory = db.transaction(() => {
+        hint = db.transaction(() => {
           const count = (db.prepare("SELECT COUNT(*) AS n FROM tool_calls WHERE session = ? AND tool = 'hook_advisory'").get(options.session) as { n: number }).n;
           if (count >= MAX_ADVISORIES) return false;
           recordToolCall(db, { repoId, tool: 'hook_advisory', session: options.session!, returnedTokens: 0, ms: null });
@@ -166,5 +191,5 @@ export async function runReadNudge(options: { cwd?: string; stateDir: string; fi
       }
     }
   } finally { db.close(); }
-  return advisory ? JSON.stringify({ hookSpecificOutput: { hookEventName: 'PreToolUse', additionalContext: ADVISORY } }) : '';
+  return hint ? JSON.stringify({ hookSpecificOutput: { hookEventName: 'PreToolUse', additionalContext: advisory(term) } }) : '';
 }

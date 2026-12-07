@@ -84,9 +84,13 @@ export function formatContext(items: Location[], query = ''): string {
 }
 
 /** `total` can exceed matches.length when --limit cut the list; say so, so an audit is never silently partial. */
-export function formatExact(matches: ExactMatch[], total: number): string {
+export function formatExact(matches: ExactMatch[], total: number, omitted: ExactMatch[] = []): string {
   const lines = matches.map(match => `${match.path}:${match.line}  ${match.text}`);
   if (total > matches.length) lines.push(`... ${total - matches.length} more matches (raise --limit or --budget)`);
+  // A cut-off list must still say which files are affected.
+  const files = new Map<string, number>();
+  for (const match of omitted) files.set(match.path, (files.get(match.path) ?? 0) + 1);
+  if (files.size) lines.push(`not shown: ${[...files].slice(0, 40).map(([path, count]) => `${path} (${count})`).join(', ')}${files.size > 40 ? `, and ${files.size - 40} more files` : ''}`);
   return lines.join('\n');
 }
 

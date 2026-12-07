@@ -111,7 +111,7 @@ export async function runSessionStartHook(options: { cwd?: string; stateDir: str
           if (files.length) lines.push(`Files: ${files.join(', ')}`);
         }
       }
-      lines.push('Explore code with `cairn context "<question>"` or `cairn context search "<term>"` in the shell before Grep/Glob/Read; then Read with offset and limit.');
+      lines.push('Before any search across files, use `cairn context "<question>"`, or `cairn context search "<term>" --exact|--regex` for every match; then Read with offset and limit.');
       let output = lines.join('\n');
       while (estimateTokens(output) > 400) { output = lines.slice(0, -1).join('\n') + '\n' + lines.at(-1); if (lines.length <= 1) break; lines.splice(1, 1); }
       return redactSafe(output);

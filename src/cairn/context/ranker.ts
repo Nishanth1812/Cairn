@@ -20,22 +20,25 @@ export function rankCandidates(candidates: CandidateChunk[], query: string): Ran
   const queryWords = [...new Set(queryTerms(query).map(word => word.toLocaleLowerCase()))];
   const hasProseTerm = queryWords.some(word => PROSE_TERM.test(word));
   const hasTestTerm = queryWords.some(word => /test|spec/.test(word));
+  const longWords = queryWords.filter(word => word.length > 2);
   const ranked = candidates.map(candidate => {
     // camelCase file names (repoRegistry.ts) count as words; a query word that starts with a name part (repository ~ repo) matches it too.
     const pathParts = candidate.path.replace(/([a-z0-9])([A-Z])/g, '$1 $2').toLocaleLowerCase().split(/[\/_. -]/);
     const symbolNames = (candidate.symbols ?? []).map(name => name.toLocaleLowerCase());
-    const symbolMatch = queryWords.some(word => symbolNames.some(name => name === word || name.includes(word)));
+    // Each signal is the share of the query's words it explains, so one common word cannot outrank a result that matches them all.
+    const share = (matches: (word: string) => boolean) => longWords.filter(matches).length / (longWords.length || 1);
     const defScore = (candidate.defines ?? []).some(name => queryWords.includes(name.toLocaleLowerCase())) ? 1 : 0;
     // A full identifier asks for its definition, which must beat file neighbours that share every symbol and path signal.
     const namedScore = (candidate.defines ?? []).some(name => /_|[a-z][A-Z]/.test(name) && queryWords.includes(name.toLocaleLowerCase())) ? 1 : 0;
-    const pathMatch = queryWords.some(word => pathParts.some(part => part === word || part.includes(word) || (part.length >= 4 && word.startsWith(part))));
-    const pathScore = pathMatch ? 1 : 0;
-    const symbolScore = symbolMatch ? 1 : 0;
+    const pathScore = share(word => pathParts.some(part => part.includes(word) || (part.length >= 4 && word.startsWith(part))));
+    const symbolScore = share(word => symbolNames.some(name => name.includes(word)));
+    const text = candidate.safeText.toLocaleLowerCase();
+    const coverage = share(word => text.includes(word));
     const referenceScore = Math.min(candidate.referenceCount ?? 0, 20) / 20;
     const testPenalty = ((isTest(candidate.path) || isGenerated(candidate.path)) && !hasTestTerm) || ((isDocumentation(candidate.path) || isProse(candidate.path)) && !hasProseTerm) ? 0.35 : 0;
     const intentScore = isIntent(candidate.path) && queryWords.some(word => words(candidate.safeText).includes(word)) ? 1 : 0;
     const penalty = Math.max(testPenalty, isBoilerplate(candidate.safeText) ? 0.35 : 0);
-    const score = Math.max(0, 0.45 * candidate.normalizedBM25 + 0.40 * defScore + 0.40 * namedScore + 0.20 * symbolScore + 0.15 * pathScore + 0.10 * intentScore + 0.05 * referenceScore - penalty);
+    const score = Math.max(0, 0.45 * candidate.normalizedBM25 + 0.40 * defScore + 0.40 * namedScore + 0.20 * symbolScore + 0.15 * pathScore + 0.30 * coverage + 0.10 * intentScore + 0.05 * referenceScore - penalty);
     const signals: Array<[SelectionReason, number]> = [
       ['lexical', candidate.normalizedBM25], ['symbol', Math.max(symbolScore, defScore)], ['path', pathScore], ['intent', intentScore],
     ];

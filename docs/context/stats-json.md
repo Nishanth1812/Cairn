@@ -17,6 +17,6 @@ Top-level fields:
   - `feedback` — `{ miss, bad_output, error }` counts from `cairn context feedback`
 - `byRepo` — up to ten `{ repo, lookups, returned }` rows, most-used first, for `search` and `context`
 
-`cairn context feedback list [--since 7d] [--limit N]` prints the filed feedback, newest first.
+`cairn context feedback list [--since 7d] [--limit N] [--all]` prints open reports, newest first, then misses nobody had to report: lookups that returned nothing and searches run by hand right after a lookup (the latter needs the `--tool-hints` hook). `feedback replay <id>` shows what that query returns now, and `feedback resolve <id>...` closes reports; `--all` includes closed ones.
 
 Window: `--since` accepts a duration such as `1d`, `7d` or `30d`. Omitting it applies no time filter.

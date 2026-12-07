@@ -4,6 +4,7 @@ import type Database from 'better-sqlite3';
 const WEFT_TOOLS = ['search', 'context'];
 // Only sweeps count against adoption: a ranged Read after a Cairn Context search is the intended flow, not a miss.
 const NATIVE_TOOLS = ['Read-whole', 'Grep', 'Glob', 'Bash-search'];
+const SWEEP_LIST = NATIVE_TOOLS.map((tool) => `'${tool}'`).join(',');
 
 export function getStats(db: Database.Database, since?: string) {
   const rows = db.prepare('SELECT tool, COUNT(*) AS calls, COALESCE(SUM(returned_tokens),0) AS returned FROM tool_calls WHERE (? IS NULL OR observed_at>=?) GROUP BY tool')
@@ -23,14 +24,32 @@ export function getStats(db: Database.Database, since?: string) {
   };
 }
 
-const SWEEPS = NATIVE_TOOLS.map((tool) => `'${tool}'`).join(',');
+/** Misses nobody had to report: lookups that came back empty, and searches an agent ran by hand right after asking Cairn. */
+export function lookupSignals(db: Database.Database, since?: string) {
+  const from = since ?? new Date(Date.now() - 14 * 24 * 60 * 60 * 1000).toISOString();
+  // ms marks rows written since lookups started recording it; older rows never stored paths for every mode.
+  const empty = db.prepare(`SELECT r.display_name AS repo, t.query AS query, COUNT(*) AS n FROM tool_calls t JOIN repositories r ON r.id = t.repo_id
+    WHERE t.tool IN ('search','context') AND t.ms IS NOT NULL AND t.paths IS NULL AND t.query IS NOT NULL AND t.observed_at >= ? GROUP BY r.id, t.query ORDER BY n DESC, MAX(t.id) DESC LIMIT 10`).all(from) as Array<{ repo: string; query: string; n: number }>;
+  const fallbacks = db.prepare(`SELECT r.display_name AS repo, t.query AS query, n.query AS followed FROM tool_calls n
+    JOIN tool_calls t ON t.id = (SELECT MAX(w.id) FROM tool_calls w WHERE w.tool IN ('search','context') AND w.id < n.id AND w.session IS NOT NULL AND n.session LIKE w.session || '%')
+    LEFT JOIN repositories r ON r.id = t.repo_id
+    WHERE n.tool IN (${SWEEP_LIST}) AND n.query IS NOT NULL AND n.observed_at >= ? AND julianday(n.observed_at) - julianday(t.observed_at) < 5.0 / 1440 ORDER BY n.id DESC LIMIT 10`).all(from) as Array<{ repo: string | null; query: string | null; followed: string }>;
+  return { empty, fallbacks };
+}
+
+export function formatSignals({ empty, fallbacks }: ReturnType<typeof lookupSignals>): string[] {
+  return [
+    ...(empty.length ? [`Returned nothing (last 14 days):\n${empty.map((row) => `  ${row.repo}: ${row.query}${row.n > 1 ? ` (x${row.n})` : ''}`).join('\n')}`] : []),
+    ...(fallbacks.length ? [`Searched again after a lookup:\n${fallbacks.map((row) => `  ${row.repo ?? '-'}: ${row.query ?? '-'} -> ${row.followed}`).join('\n')}`] : []),
+  ];
+}
 
 /** Did Cairn Context answer, or did the agent fall back? Everything comes from rows already written; nothing is estimated. */
 function qualityStats(db: Database.Database, since?: string) {
   const s = since ?? null;
   // A lookup "fell back" when the same session ran a sweep after it and before its next Cairn Context lookup.
   const fallback = db.prepare(`SELECT COUNT(*) AS lookups, COALESCE(SUM(EXISTS(
-      SELECT 1 FROM tool_calls n WHERE n.session = t.session AND n.tool IN (${SWEEPS}) AND n.id > t.id
+      SELECT 1 FROM tool_calls n WHERE n.session = t.session AND n.tool IN (${SWEEP_LIST}) AND n.id > t.id
         AND n.id < COALESCE((SELECT MIN(w.id) FROM tool_calls w WHERE w.session = t.session AND w.tool IN ('search','context') AND w.id > t.id), 9223372036854775807))), 0) AS fellBack
     FROM tool_calls t WHERE t.tool IN ('search','context') AND t.session IS NOT NULL AND (? IS NULL OR t.observed_at>=?)`).get(s, s) as { lookups: number; fellBack: number };
   const feedback = db.prepare('SELECT kind, COUNT(*) AS n FROM lookup_feedback WHERE (? IS NULL OR observed_at>=?) GROUP BY kind').all(s, s) as { kind: string; n: number }[];

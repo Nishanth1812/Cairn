@@ -16,21 +16,24 @@ function exactExcerpt(line: string, needle: string): string {
 }
 
 /** Every line that contains `text` (case-insensitive, literal), as file:line. Semantic search ranks; this enumerates, for audits like "every reference to src/". */
-export function exactMatches(db: Database.Database, repoId: string, text: string): ExactMatch[] {
+export function exactMatches(db: Database.Database, repoId: string, text: string, regex = false): ExactMatch[] {
   const generation = activeGeneration(db, repoId);
   if (generation === null || !text) return [];
   const rows = db.prepare(`
     SELECT f.path AS path, c.start_line AS startLine, c.safe_text AS safeText
     FROM chunks c JOIN files f ON f.id = c.file_id
-    WHERE f.repo_id = ? AND f.generation_id = ? AND instr(lower(c.safe_text), lower(?)) > 0
+    WHERE f.repo_id = ? AND f.generation_id = ? AND (? IS NULL OR instr(lower(c.safe_text), lower(?)) > 0)
     ORDER BY f.path, c.start_line
-  `).all(repoId, generation, text) as Array<{ path: string; startLine: number; safeText: string }>;
+  `).all(repoId, generation, regex ? null : text, text) as Array<{ path: string; startLine: number; safeText: string }>;
+  // Agents carry grep's "a\|b" habit over; read it as alternation unless the pattern already uses a bare "|".
+  const pattern = regex ? new RegExp(/(^|[^\\])\|/.test(text) ? text : text.replaceAll('\\|', '|'), 'i') : null;
   const needle = text.toLowerCase(), seen = new Set<string>(), found: ExactMatch[] = [];
   for (const row of rows) {
     row.safeText.split(/\r?\n/).forEach((line, index) => {
       const key = `${row.path}:${row.startLine + index}`;
       // Chunks overlap, so the same line can arrive twice.
-      if (line.toLowerCase().includes(needle) && !seen.has(key)) { seen.add(key); found.push({ path: row.path, line: row.startLine + index, text: exactExcerpt(line, needle) }); }
+      const hit = pattern ? pattern.exec(line)?.[0].toLowerCase() : line.toLowerCase().includes(needle) ? needle : undefined;
+      if (hit !== undefined && !seen.has(key)) { seen.add(key); found.push({ path: row.path, line: row.startLine + index, text: exactExcerpt(line, hit) }); }
     });
   }
   return found;

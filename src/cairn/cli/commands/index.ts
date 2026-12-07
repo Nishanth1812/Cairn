@@ -22,7 +22,7 @@ import { syncClaudeInstructions, CLAUDE_CODE_GUIDELINES, installClaudeHooks, uni
 import { runHookCommand } from '../hookCommand.js';
 import { syncCodexInstructions, CODEX_GUIDELINES } from '../../integrations/codex/index.js';
 import { checkInstructions } from '../../integrations/instructions.js';
-import { getStats } from '../../telemetry/stats.js';
+import { formatSignals, getStats, lookupSignals } from '../../telemetry/stats.js';
 import { recordToolCall } from '../../telemetry/toolCalls.js';
 import { redactSafe } from '../../core/security/redactor.js';
 import { estimateTokens } from '../../core/estimate/tokenEstimator.js';
@@ -71,7 +71,7 @@ function option(args: string[], name: string, fallback?: string): string | undef
 }
 function positional(args: string[]): string[] {
   const values: string[] = [];
-  const valued = new Set(['--name', '--limit', '--budget', '--scope', '--since', '--source', '--kind', '--refs', '--query', '--session', '--repo']);
+  const valued = new Set(['--name', '--limit', '--budget', '--scope', '--since', '--source', '--kind', '--refs', '--query', '--session', '--repo', '--path']);
   for (let i = 0; i < args.length; i++) {
     if (valued.has(args[i]!)) { i++; continue; }
     if (!args[i]!.startsWith('--')) values.push(args[i]!);
@@ -343,9 +343,12 @@ export async function runCommand(args: string[], compactOutput = false): Promise
         const formatted = formatReferences(shown, all.length);
         return respond(compactOutput ? formatted : shown, formatted, shown, all.length - shown.length);
       }
-      if (group === 'search' && args.includes('--exact')) {
-        const all = repos.flatMap((repo) => exactMatches(db, repo.id, query).map((match) => prefixed(repo, match))), shownMatches = fit(all.slice(0, requireCount(option(args, '--limit'), '--limit', 100)), (match) => formatExact([match], 1));
-        return respond(compactOutput ? formatExact(shownMatches, all.length) : shownMatches, formatExact(shownMatches, all.length), shownMatches, all.length - shownMatches.length);
+      if (group === 'search' && (args.includes('--exact') || args.includes('--regex'))) {
+        const regex = args.includes('--regex'), within = option(args, '--path')?.replace(/\\/g, '/').toLowerCase();
+        if (regex) { try { new RegExp(query); } catch (error) { fail(`Invalid --regex pattern: ${(error as Error).message}`, 2); } }
+        const all = repos.flatMap((repo) => exactMatches(db, repo.id, query, regex).map((match) => prefixed(repo, match))).filter((match) => !within || match.path.toLowerCase().includes(within)), shownMatches = fit(all.slice(0, requireCount(option(args, '--limit'), '--limit', 100)), (match) => formatExact([match], 1));
+        const formatted = formatExact(shownMatches, all.length, all.slice(shownMatches.length));
+        return respond(compactOutput ? formatted : shownMatches, formatted, shownMatches, all.length - shownMatches.length);
       }
       const kind = group === 'search' ? option(args, '--kind') : undefined;
       if (kind) {
@@ -414,12 +417,32 @@ export async function runCommand(args: string[], compactOutput = false): Promise
   }
   if (group === 'health') { const db = database(); try { const repo = repoRow(db, positional(args.slice(1))[0]); const data = await checkRepoHealth(repo.root_path); return { code: findings(data) ? 4 : 0, data, warnings: findings(data) ? ['Health findings were reported.'] : [] }; } finally { db.close(); } }
   if (group === 'portfolio') { const db = database(); try { const repos = allRepos(db).map((repo) => ({ name: repo.name, rootPath: repo.rootPath, registeredAt: repo.registeredAt })); const data = await generatePortfolioSummary(repos); return { code: findings(data.totals) ? 4 : 0, data }; } finally { db.close(); } }
+  if (group === 'feedback' && positional(args.slice(1))[0] === 'resolve' && !option(args, '--kind')) {
+    const ids = positional(args.slice(1)).slice(1).map(Number);
+    if (!ids.length || ids.some((id) => !Number.isInteger(id))) fail('Usage: cairn context feedback resolve <id> [<id>...]', 2);
+    const db = database(); try {
+      const update = db.prepare('UPDATE lookup_feedback SET resolved_at = ? WHERE id = ? AND resolved_at IS NULL'), now = new Date().toISOString();
+      return { code: 0, data: { resolved: ids.filter((id) => update.run(now, id).changes) } };
+    } finally { db.close(); }
+  }
+  if (group === 'feedback' && positional(args.slice(1))[0] === 'replay' && !option(args, '--kind')) {
+    const db = database(); try {
+      const row = db.prepare('SELECT repo_id AS repoId, query, note FROM lookup_feedback WHERE id = ?').get(Number(positional(args.slice(1))[1])) as { repoId: string | null; query: string | null; note: string } | undefined;
+      if (!row?.query || !row.repoId) fail('That report has no query and repository to replay.', 3);
+      const ranked = rankCandidates(searchChunks(db, row.repoId, row.query, 20), row.query);
+      const now = formatSearch(ranked.filter((hit, index) => ranked.findIndex((other) => other.path === hit.path) === index).slice(0, 5), row.query);
+      return { code: 0, data: `Report: ${row.note}\nQuery: ${row.query}\n\nRanked results now:\n${now || '(nothing)'}` };
+    } finally { db.close(); }
+  }
   if (group === 'feedback' && positional(args.slice(1))[0] === 'list' && !option(args, '--kind')) {
     const db = database(); try {
       const since = duration(option(args, '--since'));
-      const rows = db.prepare('SELECT f.id AS id, f.kind AS kind, f.observed_at AS at, r.display_name AS repo, f.query AS query, f.note AS note FROM lookup_feedback f LEFT JOIN repositories r ON r.id = f.repo_id WHERE (? IS NULL OR f.observed_at>=?) ORDER BY f.id DESC LIMIT ?')
-        .all(since ?? null, since ?? null, requireCount(option(args, '--limit'), '--limit', 20)) as Array<{ id: number; kind: string; at: string; repo: string | null; query: string | null; note: string }>;
-      return { code: 0, data: compactOutput ? rows.map((row) => `#${row.id} ${row.kind} ${row.at.slice(0, 10)} ${row.repo ?? '-'}\n  query: ${row.query ?? '-'}\n  ${row.note}`).join('\n\n') || 'No feedback filed.' : rows };
+      const all = args.includes('--all') ? 1 : 0;
+      const rows = db.prepare('SELECT f.id AS id, f.kind AS kind, f.observed_at AS at, r.display_name AS repo, f.query AS query, f.note AS note, f.returned AS returned, f.resolved_at AS resolvedAt FROM lookup_feedback f LEFT JOIN repositories r ON r.id = f.repo_id WHERE (? IS NULL OR f.observed_at>=?) AND (? = 1 OR f.resolved_at IS NULL) ORDER BY f.id DESC LIMIT ?')
+        .all(since ?? null, since ?? null, all, requireCount(option(args, '--limit'), '--limit', 20)) as Array<{ id: number; kind: string; at: string; repo: string | null; query: string | null; note: string; returned: string | null; resolvedAt: string | null }>;
+      if (!compactOutput) return { code: 0, data: rows };
+      const reports = rows.map((row) => `#${row.id} ${row.kind} ${row.at.slice(0, 10)} ${row.repo ?? '-'}${row.resolvedAt ? ' (resolved)' : ''}\n  query: ${row.query ?? '-'}\n  ${row.note}${row.returned ? `\n  returned: ${(JSON.parse(row.returned) as string[]).slice(0, 5).join(', ')}` : ''}`).join('\n\n') || 'No open feedback.';
+      return { code: 0, data: [reports, ...formatSignals(lookupSignals(db, since))].join('\n\n') };
     } finally { db.close(); }
   }
   if (group === 'feedback') {
@@ -434,10 +457,11 @@ export async function runCommand(args: string[], compactOutput = false): Promise
         ? db.prepare("SELECT 1 FROM tool_calls WHERE tool IN ('search', 'context') AND query = ? AND session = ? LIMIT 1").get(redactSafe(query), `${session.replace(/-[^-]*$/, '')}-`)
         : db.prepare("SELECT 1 FROM tool_calls WHERE tool IN ('search', 'context') AND query = ? AND observed_at >= ? LIMIT 1").get(redactSafe(query), new Date(Date.now() - 60 * 60 * 1000).toISOString());
       if (!ran) fail('No Cairn Context search or context with that query ran in this session. Run cairn context search "<query>" first, then file the feedback with the same --query.', 3);
+      const returned = db.prepare("SELECT paths FROM tool_calls WHERE tool IN ('search', 'context') AND query = ? ORDER BY id DESC LIMIT 1").get(redactSafe(query!)) as { paths: string | null } | undefined;
       let repoId: string | null = null;
       try { repoId = repoRow(db, option(args, '--repo')).id; } catch { /* Feedback is kept even when the repo is not registered. */ }
-      const row = db.prepare('INSERT INTO lookup_feedback (repo_id, session, kind, query, note, observed_at) VALUES (?, ?, ?, ?, ?, ?)')
-        .run(repoId, session ?? null, kind, query === undefined ? null : redactSafe(query), redactSafe(note), new Date().toISOString());
+      const row = db.prepare('INSERT INTO lookup_feedback (repo_id, session, kind, query, note, observed_at, returned) VALUES (?, ?, ?, ?, ?, ?, ?)')
+        .run(repoId, session ?? null, kind, query === undefined ? null : redactSafe(query), redactSafe(note), new Date().toISOString(), returned?.paths ?? null);
       return { code: 0, data: { recorded: Number(row.lastInsertRowid), kind } };
     } finally { db.close(); }
   }
@@ -498,8 +522,8 @@ Fell back to a sweep after a lookup: ${stats.quality.fallbackPercent == null ? '
   fail(`Unknown command: ${group ?? ''}`, 2);
 }
 
-const VALUE_FLAGS = new Set(['--name', '--limit', '--budget', '--scope', '--since', '--source', '--suite', '--harness', '--repo', '--tasks', '--repeat', '--task', '--kind', '--refs', '--query', '--session']);
-export const KNOWN_FLAGS = new Set([...VALUE_FLAGS, '--force', '--repair', '--dry-run', '--keep-data', '--interactive', '--yes', '--global', '--suggest', '--uninstall', '--portable', '--exact', '--tool-hints', '--hooks']);
+const VALUE_FLAGS = new Set(['--name', '--limit', '--budget', '--scope', '--since', '--source', '--suite', '--harness', '--repo', '--tasks', '--repeat', '--task', '--kind', '--refs', '--query', '--session', '--path']);
+export const KNOWN_FLAGS = new Set([...VALUE_FLAGS, '--force', '--repair', '--dry-run', '--keep-data', '--interactive', '--yes', '--global', '--suggest', '--uninstall', '--portable', '--exact', '--regex', '--all', '--tool-hints', '--hooks']);
 
 function validateFlags(args: string[]): void {
   const valueFlags = VALUE_FLAGS;

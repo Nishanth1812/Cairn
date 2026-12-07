@@ -21,7 +21,7 @@ Commands: init, setup, auto, doctor, onboard, instructions, repos, index, search
           clean, migrate devpulse
 
 Search: cairn context search "<words>" [repo] ranks code by relevance.
-  --exact lists every case-insensitive literal match (file:line; not a regex); --kind function|class|interface|type|method|variable lists definitions (use * for all);
+  --exact lists every case-insensitive literal match (file:line); --regex does the same for a pattern; --path <part> narrows either; --kind function|class|interface|type|method|variable lists definitions (use * for all);
   --refs <symbol> lists import, re-export, call, and module-level usage sites;
   Queries like "class definitions in backend" also return matching symbols;
   --limit N caps the list. Run from a folder of repos to search all of them.

@@ -55,3 +55,45 @@ test('hooks install --tool-hints adds the pre-tool hook, covering PowerShell', (
   assert.ok(existsSync(dirname(settings)));
   assert.equal(JSON.parse(readFileSync(settings, 'utf8')).hooks.PreToolUse[0].matcher, 'Bash|PowerShell|Grep|Glob|Read');
 });
+
+test('--regex lists every match, accepts grep-style alternation and narrows with --path', () => {
+  for (const pattern of ['def get_thing_[01]\\(', 'get_thing_0\\|get_thing_1']) {
+    const out = run(repo, ['search', pattern, '--regex']);
+    assert.match(out, /src\/config\.py:\d+ {2}def get_thing_0/, pattern);
+    assert.match(out, /def get_thing_1/, pattern);
+  }
+  assert.doesNotMatch(run(repo, ['search', 'def', '--regex', '--path', 'nowhere']), /config\.py/);
+});
+
+test('a truncated exact list still names the files left out', () => {
+  writeFileSync(join(repo, 'src', 'zz_last.py'), 'def get_thing_zz():\n    return 9\n');
+  const out = run(repo, ['search', 'get_thing', '--exact', '--limit', '2']);
+  assert.match(out, /not shown: .*src\/zz_last\.py \(1\)/);
+});
+
+test('a result names only symbols that overlap its own lines', () => {
+  const hits = JSON.parse(run(repo, ['search', 'get_report_dirs', '--json'])).data;
+  assert.deepEqual(hits[0].symbols, ['get_report_dirs']);
+});
+
+test('feedback keeps what was returned, can be replayed and resolved, and is listed with automatic signals', () => {
+  run(repo, ['search', 'get_report_dirs']);
+  run(repo, ['feedback', 'the definition was not the first result', '--kind', 'bad_output', '--query', 'get_report_dirs']);
+  run(repo, ['search', 'qqqnothingmatches']);
+  const list = run(repo, ['feedback', 'list']);
+  assert.match(list, /#1 bad_output .*\n.*get_report_dirs/);
+  assert.match(list, /returned: src\/config\.py/);
+  assert.match(list, /Returned nothing[\s\S]*qqqnothingmatches/);
+  assert.match(run(repo, ['feedback', 'replay', '1']), /src\/config\.py:1-\d+ {2}get_report_dirs/);
+  run(repo, ['feedback', 'resolve', '1']);
+  assert.doesNotMatch(run(repo, ['feedback', 'list']), /#1 bad_output/);
+  assert.match(run(repo, ['feedback', 'list', '--all']), /#1 bad_output .*resolved/);
+});
+
+test('a search run after a lookup is reported as a fallback, and the hint offers the equivalent command', () => {
+  const asSession = (args) => execFileSync('node', ['--no-warnings', BIN, ...args], { cwd: repo, env: { ...env, CLAUDE_CODE_SESSION_ID: 'fb' }, input: '', encoding: 'utf8' });
+  asSession(['search', 'report directories']);
+  const hint = run(repo, ['hook', 'pre-tool-use'], JSON.stringify({ session_id: 'fb', cwd: repo, tool_name: 'Bash', tool_input: { command: 'grep -rn "get_report\\|get_thing" src' } }));
+  assert.match(JSON.parse(hint).hookSpecificOutput.additionalContext, /cairn context search "get_report\|get_thing" --regex/);
+  assert.match(run(repo, ['feedback', 'list']), /Searched again after a lookup[\s\S]*report directories .*get_report/);
+});

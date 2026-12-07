@@ -35,6 +35,7 @@ Normal lookups search the local index instead of rereading every file. To detect
 cairn context "where is auth handled"      # ranked snippets packed to a token budget
 cairn context search "retryRequest"                # ranked hits
 cairn context search --exact "TODO(auth)"          # case-insensitive literal matches, file:line (not regex)
+cairn context search --regex "retry|backoff" --path src # the same for a pattern, narrowed by path
 cairn context search --kind function "*"           # definitions by kind
 cairn context search --refs retryRequest           # functions and methods that use a symbol
 cairn context search "billing" --repo myrepo       # target a registered repository
