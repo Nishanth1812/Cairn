@@ -3,8 +3,8 @@
 import assert from 'node:assert/strict';
 import { execFileSync } from 'node:child_process';
 import Database from 'better-sqlite3';
-import { chmodSync, mkdirSync, mkdtempSync, rmSync, writeFileSync } from 'node:fs';
-import { join, resolve } from 'node:path';
+import { chmodSync, mkdirSync, mkdtempSync, readdirSync, rmSync, writeFileSync } from 'node:fs';
+import { dirname, join, resolve } from 'node:path';
 import { test } from 'node:test';
 import { stateDbPath } from './stateDb.mjs';
 
@@ -25,7 +25,7 @@ function fixture(name) {
     try { return db.prepare('SELECT active_generation AS generation FROM repo_index_state').get().generation; } finally { db.close(); }
   };
   const cleanup = () => { for (const dir of [repo, home]) rmSync(dir, { recursive: true, force: true, maxRetries: 30, retryDelay: 200 }); };
-  return { repo, env, run, search, generation, cleanup };
+  return { repo, home, env, run, search, generation, cleanup };
 }
 
 test('a binary file no longer forces a full rebuild on every structural change', () => {
@@ -52,6 +52,35 @@ test('an oversized file is skipped by incremental patches as well as by the full
     writeFileSync(join(fx.repo, 'src', 'huge.js'), `export const zzOversizeNeedle = 1;\n${'const filler = "padding padding padding";\n'.repeat(70_000)}`);
     assert.deepEqual(fx.search('zzOversizeNeedle'), [], 'a file over the 2 MB cap must not be read by a patch');
     assert.deepEqual(fx.search('zzOversizeBaseline'), ['src/app.js']);
+  } finally { fx.cleanup(); }
+});
+
+test('a finished index leaves no index or background lock files behind', () => {
+  const fx = fixture('locks');
+  try {
+    mkdirSync(join(fx.repo, 'src'));
+    writeFileSync(join(fx.repo, 'src', 'app.js'), 'export const zzLockProbe = 1;\n');
+    assert.deepEqual(fx.search('zzLockProbe'), ['src/app.js']);
+    const leftovers = readdirSync(dirname(stateDbPath(fx.home))).filter((name) => name.endsWith('.lock'));
+    assert.deepEqual(leftovers, [], 'the background worker and the index writer must each remove their lock on exit');
+  } finally { fx.cleanup(); }
+});
+
+test('lockfiles and data dumps are not indexed; small configuration JSON still is', () => {
+  const fx = fixture('hygiene');
+  try {
+    mkdirSync(join(fx.repo, 'src'));
+    writeFileSync(join(fx.repo, 'src', 'app.js'), 'export const zzHygieneSource = 1;\n');
+    writeFileSync(join(fx.repo, 'yarn.lock'), '# zzHygieneLockfile\nresolved "https://example.invalid/pkg"\n');
+    mkdirSync(join(fx.repo, 'data'));
+    writeFileSync(join(fx.repo, 'data', 'metrics.csv'), 'name,value\nzzHygieneCsv,1\n');
+    writeFileSync(join(fx.repo, 'tsconfig.json'), '{ "compilerOptions": { "zzHygieneConfig": true } }\n');
+    writeFileSync(join(fx.repo, 'metrics.json'), `{"zzHygieneBigJson": ${'0123456789'.repeat(30_000)}}\n`);
+    assert.deepEqual(fx.search('zzHygieneSource'), ['src/app.js']);
+    assert.deepEqual(fx.search('zzHygieneLockfile'), [], 'a lockfile is never indexed');
+    assert.deepEqual(fx.search('zzHygieneCsv'), [], 'CSV data dumps are never indexed');
+    assert.deepEqual(fx.search('zzHygieneBigJson'), [], 'JSON over 256 KB is treated as a generated artifact');
+    assert.deepEqual(fx.search('zzHygieneConfig'), ['tsconfig.json'], 'small configuration JSON stays searchable');
   } finally { fx.cleanup(); }
 });
 
