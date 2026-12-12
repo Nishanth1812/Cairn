@@ -7,6 +7,7 @@ import { readFile } from 'node:fs/promises';
 import { homedir } from 'node:os';
 import { pathToFileURL } from 'node:url';
 import { runAudit, DataError, type AuditHost } from '../optimize/audit.js';
+import { cairnTelemetry, type CairnTelemetry } from '../optimize/cairnTelemetry.js';
 import { compareReports, type AuditComparison, type TaskOutcome } from '../optimize/compare.js';
 import { hostCoverage } from '../optimize/hosts.js';
 import { selectProjects } from '../optimize/projects.js';
@@ -35,6 +36,8 @@ Audit options:
   --session-id <id>      audit one exact session ID; whether it is still running is unknown
   --recent              prioritize recently modified local files (mtime estimate for Claude/Codex;
                          OpenCode uses session activity metadata)
+  --with-cairn-telemetry  add each session's cairn context lookups (claude-code only; the Cairn state
+                         database is opened read-only, and a missing one is reported, not an error)
   --home <dir>           override the host home directory (for tests and alternate installs)
 Session list options:
   --host <host>          claude-code (default), codex or opencode
@@ -72,6 +75,11 @@ function coverageText(hosts: ReturnType<typeof hostCoverage>): string {
   return lines.join('\n');
 }
 
+function telemetryText(telemetry: CairnTelemetry): string {
+  if (!telemetry.available) return telemetry.message ?? '';
+  const rows = telemetry.sessions.map((session) => `  ${session.sessionId}  ${session.cairnLookups} cairn lookups, ${session.nativeSearchCalls} native searches, ${session.largeOutputCount} large outputs`);
+  return [`Cairn Context lookups per audited session (read-only, from ${telemetry.database}):`, ...rows].join('\n');
+}
 function summaryText(report: Awaited<ReturnType<typeof runAudit>>): string {
   const b = report.bounds;
   const lines = [
@@ -175,13 +183,13 @@ export async function runOptimize(argv: string[]): Promise<number> {
   };
   // Unknown flags fail closed: a misspelled option (e.g. --projct) must never fall back to
   // scanning every project when the user asked for one project.
-  const knownFlags = new Set(['--consent', '--recent', '--project', '--session-id', '--home', '--sessions', '--host']);
+  const knownFlags = new Set(['--consent', '--recent', '--with-cairn-telemetry', '--project', '--session-id', '--home', '--sessions', '--host']);
   const rejectUnknownFlags = (allowed: Set<string> = knownFlags): void => {
     for (let index = 0; index < flags.length; index++) {
       const flag = flags[index]!;
       if (!flag.startsWith('--')) continue;
       if (!allowed.has(flag)) throw new OptimizeError(`Unknown flag "${flag}".`, 2, 'invalid_arguments');
-      if (flag !== '--consent' && flag !== '--recent') {
+      if (flag !== '--consent' && flag !== '--recent' && flag !== '--with-cairn-telemetry') {
         // Value flags consume the next token; it was validated by option() above.
         index++;
       }
@@ -316,7 +324,7 @@ export async function runOptimize(argv: string[]): Promise<number> {
       rejectUnknownFlags();
       for (let index = 0; index < flags.length; index++) {
         const flag = flags[index]!;
-        if (flag === '--consent' || flag === '--recent') continue;
+        if (flag === '--consent' || flag === '--recent' || flag === '--with-cairn-telemetry') continue;
         if (flag.startsWith('--')) { index++; continue; }
         throw new OptimizeError(`Unexpected argument "${flag}".`, 2, 'invalid_arguments');
       }
@@ -345,9 +353,12 @@ export async function runOptimize(argv: string[]): Promise<number> {
       if (maxSessions !== undefined && (!Number.isSafeInteger(maxSessions) || maxSessions < 1)) {
         throw new OptimizeError('--sessions requires a positive integer', 2, 'invalid_arguments');
       }
-      const report = await runAudit({ home, project, sessionId, maxSessions, host, recent: flags.includes('--recent') });
-      if (json) return { code: 0, data: report };
-      return { code: 0, data: summaryText(report) };
+      const withTelemetry = flags.includes('--with-cairn-telemetry');
+      if (withTelemetry && host !== 'claude-code') throw new OptimizeError('--with-cairn-telemetry is available for the claude-code host only.', 2, 'invalid_arguments');
+      const report = await runAudit({ home, project, sessionId, maxSessions, host, recent: flags.includes('--recent'), perSession: withTelemetry });
+      const telemetry = withTelemetry ? await cairnTelemetry(report.sessions ?? []) : undefined;
+      if (json) return { code: 0, data: telemetry ? { ...report, cairnTelemetry: telemetry } : report };
+      return { code: 0, data: summaryText(report) + (telemetry ? `\n\n${telemetryText(telemetry)}` : '') };
     }
     throw new OptimizeError(`Unknown optimize command "${command ?? ''}".\n\n${HELP}`, 2, 'invalid_arguments');
   })().catch((error: unknown): Result => {

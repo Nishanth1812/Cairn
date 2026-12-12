@@ -59,9 +59,11 @@ export interface AuditReport {
   coverage: { id: AuditHost; label: string; reader: 'implemented' | 'not implemented'; categories: Record<string, { coverage: string; detail: string }> };
   limitations: string[];
   overhead: { elapsedMs: number };
+  // Per-session counts, present only when requested (Claude Code): joined with Cairn Context telemetry by session id.
+  sessions?: Array<{ sessionId: string; project: string; nativeSearchCalls: number; largeOutputCount: number }>;
 }
 
-export interface AuditOptions { home: string; project?: string; sessionId?: string; maxSessions?: number; host?: AuditHost; recent?: boolean }
+export interface AuditOptions { home: string; project?: string; sessionId?: string; maxSessions?: number; host?: AuditHost; recent?: boolean; perSession?: boolean }
 
 const MAX_ROWS = 10;
 const estimate = (chars: number): number => Math.round(chars / 4 * 1.1);
@@ -325,7 +327,7 @@ async function runClaudeAudit(options: AuditOptions, maxSessions: number, starte
   if (withoutUsage > 0) limitations.push(`${withoutUsage} of ${sessions.length} audited sessions carry no provider-reported usage; their token side is only estimated (from observed tool-result sizes; assistant commentary is not measurable).`);
   if (bounds.sessionsSkipped > 0) limitations.push(`${bounds.sessionsSkipped} session file(s) beyond the ${maxSessions}-session cap were not scanned; rerun with --project to focus scope instead of inferring from partial data.`);
 
-  return buildReport({
+  const report = buildReport({
     host: 'claude-code',
     project: options.project ?? null,
     sessionId: options.sessionId,
@@ -336,6 +338,8 @@ async function runClaudeAudit(options: AuditOptions, maxSessions: number, starte
     started,
     home: options.home,
   });
+  if (!options.perSession) return report;
+  return { ...report, sessions: sessions.map((session) => ({ sessionId: session.sessionId, project: session.project, nativeSearchCalls: session.nativeSearchCalls ?? 0, largeOutputCount: session.largeOutputCount })) };
 }
 
 async function runCodexAudit(options: AuditOptions, maxSessions: number, started: number): Promise<AuditReport> {

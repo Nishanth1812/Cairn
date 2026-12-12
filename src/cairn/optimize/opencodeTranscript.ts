@@ -38,11 +38,8 @@
 // The pre-SQLite flat-file layout (storage/session|message|part JSON files) is intentionally
 // not read: it is frozen at migration time and has no verified reader here, so sessions that
 // exist only there are reported as unavailable, never as zero.
-import { existsSync, mkdtempSync, readdirSync, rmSync, statSync } from 'node:fs';
-import { homedir, tmpdir } from 'node:os';
-import { isAbsolute, join, resolve } from 'node:path';
-import { pathToFileURL } from 'node:url';
-import { performance } from 'node:perf_hooks';
+import { homedir } from 'node:os';
+import { isAbsolute, join } from 'node:path';
 import type Database from 'better-sqlite3';
 import { DataError } from './errors.js';
 import { openReadOnlySqlite } from './readOnlySqlite.js';
