@@ -1,31 +1,40 @@
 import { existsSync } from 'node:fs';
 import { spawn } from 'node:child_process';
-import { execFile } from 'node:child_process';
 import { randomUUID } from 'node:crypto';
 import { homedir, tmpdir } from 'node:os';
 import { basename, dirname, join, resolve } from 'node:path';
 import { getUserPaths, normalizeCanonicalPath } from '../config/paths.js';
 import { loadConfig } from '../config/manager.js';
-import { openDatabase } from '../storage/db.js';
+import { CLI_BUSY_TIMEOUT_MS, openDatabase } from '../storage/db.js';
 import { migrate } from '../storage/migrator.js';
 import { promisify } from 'node:util';
+import { execFile } from 'node:child_process';
 
 const run = promisify(execFile);
 
-export async function ensureRepoOnboarded(cwd: string, options: { stateDir?: string; home?: string; cliPath?: string; spawnChild?: typeof spawn; spawnIndex?: boolean; allowProtected?: boolean; configPath?: string; tempDir?: string } = {}) {
+// Directories that are never a project even when a git repo sits inside them. The home directory itself is one of them,
+// but only by exact match: repos under ~/code are ordinary projects.
+function protectedDirectories(paths: ReturnType<typeof getUserPaths>, tempDir: string): string[] {
+  const system = process.platform === 'win32'
+    ? [process.env.SystemRoot, process.env.ProgramFiles, process.env['ProgramFiles(x86)'], process.env.ProgramW6432, process.env.ProgramData]
+    : ['/usr', '/etc', '/var', '/System', '/Library', '/private', '/bin', '/sbin', '/boot', '/dev', '/proc', '/sys'];
+  return [paths.state, paths.cache, paths.config, tempDir, ...system.filter((value): value is string => Boolean(value))].map((path) => resolve(path));
+}
+
+export async function ensureRepoOnboarded(cwd: string, options: { stateDir?: string; home?: string; cliPath?: string; spawnChild?: typeof spawn; spawnIndex?: boolean; allowProtected?: boolean; configPath?: string; tempDir?: string; busyTimeoutMs?: number } = {}) {
   if (!(await loadConfig(options.configPath)).autoOnboard) return { onboarded: false, reason: 'disabled' };
   let root = resolve(cwd);
   while (!existsSync(join(root, '.git'))) { const parent = dirname(root); if (parent === root) return { onboarded: false, reason: 'not-git' }; root = parent; }
   const home = resolve(options.home ?? homedir()), paths = getUserPaths();
-  const protectedPaths = [home, paths.state, paths.cache, options.tempDir ?? tmpdir()].map((path) => resolve(path));
   const normalize = (path: string) => resolve(path).replace(/\\/g, '/').toLowerCase().replace(/\/$/, '');
   const within = (path: string, base: string) => normalize(path) === normalize(base) || normalize(path).startsWith(`${normalize(base)}/`);
-  if (!options.allowProtected && (root === dirname(root) || protectedPaths.some((p) => within(root, p)))) return { onboarded: false, reason: 'protected' };
+  const isHome = normalize(root) === normalize(home);
+  if (!options.allowProtected && (root === dirname(root) || isHome || protectedDirectories(paths, options.tempDir ?? tmpdir()).some((p) => within(root, p)))) return { onboarded: false, reason: 'protected' };
   const rootPath = await normalizeCanonicalPath(root);
   const stateDir = options.stateDir ?? paths.state;
-  const db = openDatabase(stateDir);
+  const db = openDatabase(stateDir, { busyTimeoutMs: options.busyTimeoutMs ?? CLI_BUSY_TIMEOUT_MS });
   try {
-    migrate(db);
+    migrate(db, undefined, { vacuum: false });
     const find = () => db.prepare('SELECT id FROM repositories WHERE lower(root_path) = lower(?)').get(rootPath) as { id: string } | undefined;
     // Most session starts find the repo already registered: answer that without queueing behind an indexer for the write lock.
     const known = find();

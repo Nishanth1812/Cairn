@@ -13,12 +13,20 @@ export function getStats(db: Database.Database, since?: string) {
   const sum = (tools: string[], key: 'calls' | 'returned') => tools.reduce((total, tool) => total + (byTool.get(tool)?.[key] ?? 0), 0);
   const weftCalls = sum(WEFT_TOOLS, 'calls'), nativeCalls = sum(NATIVE_TOOLS, 'calls');
   const hook = byTool.get('hook_prompt');
+  const quality = qualityStats(db, since);
   return {
     // Native sweep counts only exist when the optional per-tool hook was enabled; zero is not evidence that no sweeps happened.
     adoption: { percent: nativeCalls ? Math.round(100 * weftCalls / (weftCalls + nativeCalls)) : null, weftCalls, nativeCalls: nativeCalls || null, nativeCallsObserved: nativeCalls > 0 },
     toolTokens: { calls: weftCalls, returned: sum(WEFT_TOOLS, 'returned') },
     promptHook: { injections: hook?.calls ?? 0, returned: hook?.returned ?? 0 },
-    quality: qualityStats(db, since),
+    quality,
+    // Tells a consumer whether a number was measured. A zero fallbackPercent with no sweep rows means nothing was observed, not that agents never fell back.
+    observability: {
+      lookups: weftCalls > 0 ? 'observed' : 'none',
+      nativeSweeps: nativeCalls > 0 ? 'observed' : 'not-observed',
+      fallbackPercent: nativeCalls > 0 && quality.fallbackPercent !== null ? 'measured' : 'not-measured',
+      followThroughPercent: quality.followThroughPercent !== null ? 'measured' : 'not-measured',
+    },
     byRepo: db.prepare(`SELECT r.display_name AS repo, COUNT(*) AS lookups, COALESCE(SUM(t.returned_tokens), 0) AS returned FROM tool_calls t JOIN repositories r ON r.id = t.repo_id
       WHERE t.tool IN ('search','context') AND (? IS NULL OR t.observed_at>=?) GROUP BY r.id ORDER BY lookups DESC LIMIT 10`).all(since ?? null, since ?? null) as { repo: string; lookups: number; returned: number }[],
   };
@@ -30,11 +38,31 @@ export function lookupSignals(db: Database.Database, since?: string) {
   // ms marks rows written since lookups started recording it; older rows never stored paths for every mode.
   const empty = db.prepare(`SELECT r.display_name AS repo, t.query AS query, COUNT(*) AS n FROM tool_calls t JOIN repositories r ON r.id = t.repo_id
     WHERE t.tool IN ('search','context') AND t.ms IS NOT NULL AND t.paths IS NULL AND t.query IS NOT NULL AND t.observed_at >= ? GROUP BY r.id, t.query ORDER BY n DESC, MAX(t.id) DESC LIMIT 10`).all(from) as Array<{ repo: string; query: string; n: number }>;
-  const fallbacks = db.prepare(`SELECT r.display_name AS repo, t.query AS query, n.query AS followed FROM tool_calls n
-    JOIN tool_calls t ON t.id = (SELECT MAX(w.id) FROM tool_calls w WHERE w.tool IN ('search','context') AND w.id < n.id AND w.session IS NOT NULL AND n.session LIKE w.session || '%')
-    LEFT JOIN repositories r ON r.id = t.repo_id
-    WHERE n.tool IN (${SWEEP_LIST}) AND n.query IS NOT NULL AND n.observed_at >= ? AND julianday(n.observed_at) - julianday(t.observed_at) < 5.0 / 1440 ORDER BY n.id DESC LIMIT 10`).all(from) as Array<{ repo: string | null; query: string | null; followed: string }>;
-  return { empty, fallbacks };
+  return { empty, fallbacks: fallbackSignals(db, from) };
+}
+
+// Session keys are "<session>-" for lookups and "<session>-<agent>" for hook sweeps, so a sweep belongs to every lookup
+// whose key is a prefix of its own. Exact prefix keys are looked up through idx_tool_calls_session; the old LIKE join scanned
+// every earlier lookup for every sweep.
+function latestLookupFor(db: Database.Database, sweepSession: string, beforeId: number): { query: string | null; repoName: string | null; observedAt: string } | undefined {
+  const prefixes = [...sweepSession].map((_, index) => sweepSession.slice(0, index + 1));
+  return db.prepare(`SELECT t.query AS query, r.display_name AS repoName, t.observed_at AS observedAt FROM tool_calls t LEFT JOIN repositories r ON r.id = t.repo_id
+    WHERE t.tool IN ('search','context') AND t.session IN (${prefixes.map(() => '?').join(',')}) AND t.id < ? ORDER BY t.id DESC LIMIT 1`)
+    .get(...prefixes, beforeId) as { query: string | null; repoName: string | null; observedAt: string } | undefined;
+}
+
+function fallbackSignals(db: Database.Database, from: string): Array<{ repo: string | null; query: string | null; followed: string }> {
+  const sweeps = db.prepare(`SELECT id, session, query, observed_at AS observedAt FROM tool_calls
+    WHERE tool IN (${SWEEP_LIST}) AND query IS NOT NULL AND session IS NOT NULL AND observed_at >= ? ORDER BY id DESC`).all(from) as Array<{ id: number; session: string; query: string; observedAt: string }>;
+  const out: Array<{ repo: string | null; query: string | null; followed: string }> = [];
+  for (const sweep of sweeps) {
+    if (out.length >= 10) break;
+    const lookup = latestLookupFor(db, sweep.session, sweep.id);
+    // Only a sweep within five minutes of the lookup it followed counts as a search "again after a lookup".
+    if (!lookup || !(Date.parse(sweep.observedAt) - Date.parse(lookup.observedAt) < 5 * 60 * 1000)) continue;
+    out.push({ repo: lookup.repoName, query: lookup.query, followed: sweep.query });
+  }
+  return out;
 }
 
 export function formatSignals({ empty, fallbacks }: ReturnType<typeof lookupSignals>): string[] {

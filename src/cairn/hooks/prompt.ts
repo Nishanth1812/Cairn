@@ -1,29 +1,31 @@
 import { stat } from 'node:fs/promises';
 import { existsSync } from 'node:fs';
 import { isAbsolute, join, relative, resolve, sep } from 'node:path';
-import { openDatabase } from '../storage/db.js';
-import { hookGitRoot, repoFor } from './claude.js';
+import type Database from 'better-sqlite3';
+import { HOOK_BUSY_TIMEOUT_MS, openDatabase } from '../storage/db.js';
+import { hookDatabase, hookGitRoot, logHookFailure, repoFor } from './claude.js';
 import { estimateTokens } from '../core/estimate/tokenEstimator.js';
 import { redactSafe } from '../core/security/redactor.js';
 import { recordToolCall } from '../telemetry/toolCalls.js';
-import { migrate } from '../storage/migrator.js';
 
 const MAX_LOCATIONS = 3;
 const MAX_TOKENS = 350;
 const isIdentifier = (word: string) => /[a-z][A-Z]/.test(word) || word.includes('_') || (/\d/.test(word) && /[A-Za-z]/.test(word));
+// Ordinary words that are also file base names in many repos ("index", "config"). A prompt that says "config" does not name config.ts.
+const COMMON_NAMES = new Set(['index', 'config', 'configs', 'main', 'utils', 'util', 'types', 'server', 'client', 'model', 'models', 'test', 'tests', 'spec', 'specs', 'readme', 'package', 'common', 'shared', 'helpers', 'helper', 'default', 'defaults', 'errors', 'handler', 'handlers', 'routes', 'router', 'schema', 'schemas', 'setup', 'start', 'status', 'state', 'store', 'command', 'commands', 'hooks', 'tools', 'build', 'output', 'input', 'cache', 'logger', 'logging', 'paths', 'env', 'api', 'app', 'lib', 'src', 'dist', 'docs', 'example', 'examples', 'theme', 'styles', 'assets', 'public', 'tokens', 'token', 'context', 'hook', 'manager', 'service', 'services', 'store', 'value', 'values', 'helpers', 'constants', 'components']);
 
 /** Names a prompt mentions that can be looked up exactly: code identifiers, file names and plain words long enough to be a file's base name. */
 export function promptTerms(prompt: string): { identifiers: string[]; files: string[]; words: string[] } {
   const files = [...new Set(prompt.match(/[\w./\\-]+\.[A-Za-z0-9]{1,5}\b/g) ?? [])].map((file) => file.replace(/\\/g, '/'));
   const tokens = [...new Set(prompt.match(/[A-Za-z_][A-Za-z0-9_]*/g) ?? [])];
   return {
-    identifiers: tokens.filter(isIdentifier).slice(0, 12),
+    identifiers: tokens.filter((word) => word.length >= 4 && isIdentifier(word)).slice(0, 12),
     files: files.slice(0, 6),
-    words: tokens.filter((word) => word.length >= 5 && !isIdentifier(word)).map((word) => word.toLowerCase()).slice(0, 6),
+    words: tokens.filter((word) => word.length >= 5 && !isIdentifier(word) && !COMMON_NAMES.has(word.toLowerCase())).map((word) => word.toLowerCase()).slice(0, 6),
   };
 }
 
-/** Points the agent at code the prompt names (symbols, files) so it does not have to remember to ask Weft. Silent when nothing matches exactly. */
+/** Points the agent at code the prompt names (symbols, files) so it does not have to remember to ask Cairn. Silent when nothing matches exactly. */
 export async function runPromptHook(options: { cwd?: string; stateDir: string; prompt: string }): Promise<string> {
   const prompt = options.prompt.trim();
   if (prompt.length < 15 || prompt.startsWith('/')) return '';
@@ -32,11 +34,13 @@ export async function runPromptHook(options: { cwd?: string; stateDir: string; p
   const root = await hookGitRoot(resolve(options.cwd ?? process.cwd()));
   if (!root) return '';
   if (!existsSync(join(options.stateDir, 'weft.db'))) return '';
-  const db = openDatabase(options.stateDir);
+  const started = Date.now();
+  // Lookups only read: a read-only connection never waits for the indexer's write lock.
+  const db = openDatabase(options.stateDir, { readonly: true, busyTimeoutMs: HOOK_BUSY_TIMEOUT_MS });
+  let found: { repoId: string; text: string } | undefined;
   try {
     const repo = repoFor(db, root);
     if (!repo) return '';
-    const started = Date.now();
     const generation = (db.prepare('SELECT active_generation AS g FROM repo_index_state WHERE repo_id = ?').get(repo.id) as { g: number | null } | undefined)?.g;
     if (generation == null) return '';
     const hits = new Map<string, { line: string; rank: number }>();
@@ -52,19 +56,25 @@ export async function runPromptHook(options: { cwd?: string; stateDir: string; p
       const rows = db.prepare("SELECT path FROM files WHERE repo_id = ? AND generation_id = ? AND (lower(path) = ? OR lower(path) LIKE '%/' || ?) LIMIT 3").all(repo.id, generation, path, path) as Array<{ path: string }>;
       for (const row of rows) add(row.path, row.path, 1);
     }
-    // A plain word counts only when it names one to three source files; "index" or "config" would match half the repo.
+    // A plain word counts only when exactly one source file has that base name; "index" or "config" would match half the repo.
     for (const word of words) {
-      const rows = db.prepare("SELECT path FROM files WHERE repo_id = ? AND generation_id = ? AND path NOT LIKE '%.md' AND (lower(path) LIKE '%/' || ? || '.%' OR lower(path) LIKE ? || '.%') LIMIT 4").all(repo.id, generation, word, word) as Array<{ path: string }>;
-      if (rows.length >= 1 && rows.length <= 3) for (const row of rows) add(row.path, row.path, 2);
+      const rows = db.prepare("SELECT path FROM files WHERE repo_id = ? AND generation_id = ? AND path NOT LIKE '%.md' AND (lower(path) LIKE '%/' || ? || '.%' OR lower(path) LIKE ? || '.%') LIMIT 2").all(repo.id, generation, word, word) as Array<{ path: string }>;
+      if (rows.length === 1) add(rows[0]!.path, rows[0]!.path, 2);
     }
     const picked = [...hits.values()].sort((a, b) => a.rank - b.rank).slice(0, MAX_LOCATIONS);
     if (!picked.length) return '';
     let list = picked.map((hit) => hit.line).join('\n');
     while (estimateTokens(list) > MAX_TOKENS && picked.length > 1) { picked.pop(); list = picked.map((hit) => hit.line).join('\n'); }
-    const text = redactSafe(`Cairn matched names in this request:\n${list}`);
-    try { recordToolCall(db, { repoId: repo.id, tool: 'hook_prompt', session: null, returnedTokens: estimateTokens(text), ms: Date.now() - started }); } catch { /* Telemetry must not interrupt the session. */ }
-    return text;
+    found = { repoId: repo.id, text: redactSafe(`Cairn matched names in this request:\n${list}`) };
   } finally { db.close(); }
+  if (!found) return '';
+  let writer: Database.Database | undefined;
+  try {
+    writer = hookDatabase(options.stateDir);
+    await recordHookCall(writer, options.stateDir, { repoId: found.repoId, tool: 'hook_prompt', returnedTokens: estimateTokens(found.text), ms: Date.now() - started });
+  } catch (error) { await logHookFailure(options.stateDir, error); }
+  finally { writer?.close(); }
+  return found.text;
 }
 
 const LARGE_READ_BYTES = 32 * 1024;
@@ -155,6 +165,14 @@ async function isBroadSweep(options: { cwd: string; tool?: string; command: stri
   return false;
 }
 
+type HookCall = { repoId: string | null; tool: string; session?: string | null; returnedTokens: number; ms: number | null; paths?: string[]; query?: string };
+/** Telemetry is best effort: a busy or unavailable database loses one row, logged, and never fails the hook. */
+async function recordHookCall(db: Database.Database, stateDir: string, call: HookCall): Promise<void> {
+  try {
+    recordToolCall(db, { repoId: call.repoId, tool: call.tool, session: call.session ?? null, returnedTokens: call.returnedTokens, ms: call.ms, paths: call.paths, query: call.query });
+  } catch (error) { await logHookFailure(stateDir, error); }
+}
+
 /** PreToolUse records native lookup telemetry and may offer a few optional, per-session hints in indexed repos. */
 export async function runReadNudge(options: { cwd?: string; stateDir: string; filePath?: string; path?: string; pattern?: string; ranged?: boolean; tool?: string; command?: string; session?: string }): Promise<string> {
   const command = options.command ?? '';
@@ -164,30 +182,31 @@ export async function runReadNudge(options: { cwd?: string; stateDir: string; fi
   const size = options.tool === 'Read' && !binary && !options.ranged && options.filePath && !lockOrMinified ? await stat(resolve(cwd, options.filePath)).then((info) => (info.isFile() ? info.size : 0), () => 0) : 0;
   const whole = size >= LARGE_READ_BYTES;
   const root = await hookGitRoot(cwd);
-  const lookup = isShell(options.tool) ? (isBashSearch(command) && !searchesOutsideRepo(command, resolve(options.cwd ?? process.cwd()), root) ? BASH_SEARCH_TOOL : undefined)
+  const lookup = isShell(options.tool) ? (isBashSearch(command) && !searchesOutsideRepo(command, cwd, root) ? BASH_SEARCH_TOOL : undefined)
     : options.tool === 'Read' ? (binary ? undefined : whole ? WHOLE_READ_TOOL : 'Read')
       : options.tool === 'Grep' || options.tool === 'Glob' ? options.tool : undefined;
-  const sweep = lookup !== undefined && SWEEP_TOOLS.includes(lookup);
+  // Most PreToolUse calls (builds, edits, plain commands) are neither a lookup nor a sweep: they return before any database work.
+  if (!lookup || !root) return '';
+  const sweep = SWEEP_TOOLS.includes(lookup);
+  const stateDir = options.stateDir;
+  if (!sweep && !existsSync(join(stateDir, 'weft.db'))) return '';
   const broad = sweep && await isBroadSweep({ cwd, tool: options.tool, command, filePath: options.filePath, ranged: options.ranged, path: options.path, pattern: options.pattern }, root, whole);
   // Where a Read landed, relative to the repo, so stats can tell whether the agent read a file a lookup returned.
-  const relativeRead = options.tool === 'Read' && options.filePath && root ? relative(root, resolve(options.cwd ?? process.cwd(), options.filePath)).split(sep).join('/') : '';
+  const relativeRead = options.tool === 'Read' && options.filePath ? relative(root, resolve(cwd, options.filePath)).split(sep).join('/') : '';
   const readPaths = relativeRead && !relativeRead.startsWith('..') ? [relativeRead] : undefined;
-  const db = openDatabase(options.stateDir);
   const term = sweep ? searchedFor(options.tool, command, options.pattern) : undefined;
   let hint = false;
+  const db = hookDatabase(stateDir);
   try {
-    migrate(db); // the hook can run before any CLI command has migrated this database
-    const repoId = root ? repoFor(db, root)?.id ?? null : null;
-    if (lookup && root && (repoId || sweep)) { try { recordToolCall(db, { repoId, tool: lookup, session: options.session ?? null, returnedTokens: 0, ms: null, paths: readPaths, query: term === undefined ? undefined : redactSafe(term) }); } catch { /* Telemetry must not interrupt the session. */ } }
+    const repoId = repoFor(db, root)?.id ?? null;
+    if (repoId || sweep) await recordHookCall(db, stateDir, { repoId, tool: lookup, session: options.session ?? null, returnedTokens: 0, ms: null, paths: readPaths, query: term === undefined ? undefined : redactSafe(term) });
+    // The hint is decided by reads alone, so a busy indexer cannot erase it; the advisory row that caps hints per session is best effort.
     if (broad && options.session && repoId) {
       const indexed = (db.prepare('SELECT active_generation AS generation FROM repo_index_state WHERE repo_id = ?').get(repoId) as { generation: number | null } | undefined)?.generation;
-      if (indexed != null) {
-        hint = db.transaction(() => {
-          const count = (db.prepare("SELECT COUNT(*) AS n FROM tool_calls WHERE session = ? AND tool = 'hook_advisory'").get(options.session) as { n: number }).n;
-          if (count >= MAX_ADVISORIES) return false;
-          recordToolCall(db, { repoId, tool: 'hook_advisory', session: options.session!, returnedTokens: 0, ms: null });
-          return true;
-        }).immediate();
+      const count = indexed != null ? (db.prepare("SELECT COUNT(*) AS n FROM tool_calls WHERE session = ? AND tool = 'hook_advisory'").get(options.session) as { n: number }).n : MAX_ADVISORIES;
+      if (indexed != null && count < MAX_ADVISORIES) {
+        hint = true;
+        await recordHookCall(db, stateDir, { repoId, tool: 'hook_advisory', session: options.session, returnedTokens: 0, ms: null });
       }
     }
   } finally { db.close(); }

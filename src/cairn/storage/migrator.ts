@@ -229,37 +229,62 @@ ALTER TABLE lookup_feedback ADD COLUMN resolved_at TEXT;
 `;
 const migrations = [{ version: 1, sql: v1 }, { version: 2, sql: v2 }, { version: 3, sql: v3 }, { version: 4, sql: v4 }, { version: 5, sql: v5 }, { version: 6, sql: v6 }, { version: 7, sql: v7 }, { version: 8, sql: v8 }, { version: 9, sql: v9 }, { version: 10, sql: v10 }, { version: 11, sql: v11 }, { version: 12, sql: v12 }, { version: 13, sql: v13 }, { version: 14, sql: v14 }, { version: 15, sql: v15 }];
 const checksum = (sql: string) => createHash('sha256').update(sql).digest('hex');
+// Migration 1 creates the ledger. Executing it as IF NOT EXISTS keeps a re-run from failing; the stored checksum is still of the original text.
+const sqlToRun = (migration: { sql: string }) => migration.sql.replace('CREATE TABLE schema_migrations ', 'CREATE TABLE IF NOT EXISTS schema_migrations ');
 
-export function migrate(db: Database.Database, now: () => string = () => new Date().toISOString()): number[] {
+export interface MigrateOptions {
+  /** VACUUM after migration 11 reclaims the space it frees. Hooks pass false: a VACUUM can take seconds inside a hook. */
+  vacuum?: boolean;
+  /** Receives non-fatal findings. Defaults to one stderr line per distinct message per process. */
+  onWarning?: (message: string) => void;
+}
+
+const warnedOnce = new Set<string>();
+const defaultWarning = (message: string) => {
+  if (warnedOnce.has(message)) return;
+  warnedOnce.add(message);
+  process.stderr.write(`cairn: ${message}\n`);
+};
+
+function readApplied(db: Database.Database): Map<number, string> {
   const exists = db.prepare("SELECT 1 FROM sqlite_master WHERE type = 'table' AND name = 'schema_migrations'").get();
-  const applied = exists
-    ? db.prepare('SELECT version, checksum FROM schema_migrations ORDER BY version').all() as { version: number; checksum: string }[]
-    : [];
+  if (!exists) return new Map();
+  const rows = db.prepare('SELECT version, checksum FROM schema_migrations ORDER BY version').all() as { version: number; checksum: string }[];
+  return new Map(rows.map((row) => [row.version, row.checksum]));
+}
+
+// Fatal: versions this build cannot run (newer, or unknown). Non-fatal: an applied migration whose text was edited afterwards,
+// which must not lock every existing database out (the database already has that schema).
+function checkApplied(applied: Map<number, string>, warn: (message: string) => void): void {
   const known = new Map(migrations.map((migration) => [migration.version, migration]));
   const latestVersion = Math.max(...known.keys());
-  const newer = applied.find((row) => row.version > latestVersion);
-  if (newer) throw new Error(`Database schema version ${newer.version} is newer than this Weft supports (${latestVersion}); update Weft before using this database.`);
-  for (const row of applied) {
-    const migration = known.get(row.version);
-    if (!migration) {
-      throw new Error(`Database contains unknown migration version ${row.version}; this Weft version cannot safely use it.`);
-    }
-    if (checksum(migration.sql) !== row.checksum) {
-      throw new Error(`Migration checksum mismatch for version ${row.version}`);
-    }
+  for (const version of applied.keys()) {
+    if (version > latestVersion) throw new Error(`Database schema version ${version} is newer than this Weft supports (${latestVersion}); update Weft before using this database.`);
+    if (!known.has(version)) throw new Error(`Database contains unknown migration version ${version}; this Weft version cannot safely use it.`);
+    if (checksum(known.get(version)!.sql) !== applied.get(version)) warn(`migration ${version} text differs from the one applied to this database; keeping the database as is`);
   }
-  const versions = new Set(applied.map(({ version }) => version));
+}
+
+export function migrate(db: Database.Database, now: () => string = () => new Date().toISOString(), options: MigrateOptions = {}): number[] {
+  const warn = options.onWarning ?? defaultWarning;
+  // Fast path (every hook and session start): a read-only check that takes no write lock when nothing is pending.
+  const pending = readApplied(db);
+  checkApplied(pending, warn);
+  if (migrations.every((migration) => pending.has(migration.version))) return [];
   const ran: number[] = [];
-  for (const migration of migrations) {
-    if (versions.has(migration.version)) continue;
-    db.transaction(() => {
-      db.exec(migration.sql);
+  db.transaction(() => {
+    // Re-read under the write lock: another process may have applied these while this one waited for it.
+    const applied = readApplied(db);
+    checkApplied(applied, warn);
+    for (const migration of migrations) {
+      if (applied.has(migration.version)) continue;
+      db.exec(sqlToRun(migration));
       db.prepare('INSERT INTO schema_migrations (version, applied_at, checksum) VALUES (?, ?, ?)')
         .run(migration.version, now(), checksum(migration.sql));
-    }).immediate();
-    ran.push(migration.version);
-  }
-  if (ran.includes(11)) {
+      ran.push(migration.version);
+    }
+  }).immediate();
+  if (ran.includes(11) && options.vacuum !== false) {
     db.pragma('wal_checkpoint(TRUNCATE)');
     db.exec('VACUUM');
   }

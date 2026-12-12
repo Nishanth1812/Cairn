@@ -1,24 +1,35 @@
 import Database from 'better-sqlite3';
 import { existsSync, mkdirSync } from 'node:fs';
 import { rename } from 'node:fs/promises';
-import { homedir } from 'node:os';
 import { join } from 'node:path';
+import { getUserPaths } from '../config/paths.js';
 
-function defaultStateDir(): string {
-  if (process.env.LOCALAPPDATA) return join(process.env.LOCALAPPDATA, 'Weft', 'state');
-  if (process.platform === 'darwin') return join(homedir(), 'Library', 'Application Support', 'Weft', 'state');
-  return join(process.env.XDG_STATE_HOME ?? join(homedir(), '.local', 'state'), 'Weft');
+// The CLI waits up to 5 s for the write lock (an indexer may hold it). A hook must not: it runs in the middle of a
+// Claude Code turn and degrades to "skip and log" on SQLITE_BUSY instead.
+export const CLI_BUSY_TIMEOUT_MS = 5000;
+export const HOOK_BUSY_TIMEOUT_MS = 250;
+
+export interface OpenDatabaseOptions {
+  busyTimeoutMs?: number;
+  /** Read-only opens never write pragmas or migrate; the file must already exist. */
+  readonly?: boolean;
 }
 
-export function openDatabase(stateDir: string = defaultStateDir()): Database.Database {
+export function openDatabase(stateDir: string = getUserPaths().state, options: OpenDatabaseOptions = {}): Database.Database {
   const path = stateDir === ':memory:' ? stateDir : join(stateDir, 'weft.db');
+  const busyTimeoutMs = options.busyTimeoutMs ?? CLI_BUSY_TIMEOUT_MS;
+  if (options.readonly) {
+    const db = new Database(path, { readonly: true, fileMustExist: true });
+    try { db.pragma(`busy_timeout = ${busyTimeoutMs}`); return db; }
+    catch (error) { db.close(); throw error; }
+  }
   if (path !== ':memory:') mkdirSync(stateDir, { recursive: true });
   const db = new Database(path);
   try {
     db.pragma('foreign_keys = ON');
     db.pragma('journal_mode = WAL');
     db.pragma('synchronous = NORMAL');
-    db.pragma('busy_timeout = 5000');
+    db.pragma(`busy_timeout = ${busyTimeoutMs}`);
     return db;
   } catch (error) {
     db.close();

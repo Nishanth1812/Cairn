@@ -13,6 +13,7 @@ export interface HealthReport {
 }
 
 const STALE_AFTER_DAYS = 14;
+const MAX_TODO_SCAN_BYTES = 512 * 1024;
 
 export async function checkRepoHealth(repoRoot: string): Promise<HealthReport> {
   const [unmergedBranches, workingTree, files] = await Promise.all([
@@ -31,7 +32,9 @@ export async function checkRepoHealth(repoRoot: string): Promise<HealthReport> {
   }).sort((a, b) => a.name.localeCompare(b.name));
   let todoCount = 0;
   for (const file of files) {
-    const content = file.unchanged ? await readFile(join(repoRoot, file.path), 'utf8') : file.content;
+    // Unchanged files were not read by the walker. Generated or vendored blobs are skipped instead of read whole into memory.
+    if (file.unchanged && file.sizeBytes > MAX_TODO_SCAN_BYTES) continue;
+    const content = file.unchanged ? await readFile(join(repoRoot, file.path), 'utf8').catch(() => '') : file.content;
     todoCount += content.match(/\b(?:TODO|FIXME)\b/gi)?.length ?? 0;
   }
   const dirtyFilesCount = new Set([...workingTree.staged, ...workingTree.unstaged, ...workingTree.untracked]).size;
