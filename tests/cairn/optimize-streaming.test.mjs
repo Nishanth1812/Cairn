@@ -132,3 +132,21 @@ test('an unreadable transcript path fails loudly instead of reading as an empty 
   } finally { fixture.cleanup(); }
 });
 
+
+test('a ~20 MB Codex rollout with CRLF endings and no final newline reads the same as its LF form', async () => {
+  const filler = JSON.stringify({ timestamp: '2026-11-01T10:00:02Z', type: 'event_msg', payload: { type: 'agent_message', message: 'p'.repeat(1000) } });
+  const lines = [JSON.stringify({ timestamp: '2026-11-01T10:00:00Z', type: 'session_meta', payload: { id: 's5', cwd: 'C:\\repos\\demo' } })];
+  for (let index = 0; index < 20_000; index++) lines.push(filler);
+  const usage = { input_tokens: 100, cached_input_tokens: 0, cache_write_input_tokens: 0, output_tokens: 7, reasoning_output_tokens: 0, total_tokens: 107 };
+  lines.push(JSON.stringify({ timestamp: '2026-11-01T10:00:03Z', type: 'event_msg', payload: { type: 'token_count', info: { total_token_usage: usage, last_token_usage: usage } } }));
+  const fixture = writeTempFile('rollout-2026-11-01T10-00-00-s5.jsonl', lines.join('\r\n'));
+  try {
+    const bytes = statSync(fixture.path).size;
+    assert.ok(bytes > 19 * 1024 * 1024, `fixture is ${bytes} bytes`);
+    const transcript = new CodexTranscript('s5', fixture.path, 'C:\\repos\\demo', bytes);
+    await transcript.read();
+    assert.equal(transcript.lines, lines.length);
+    assert.equal(transcript.malformedLines, 0);
+    assert.equal(transcript.summary().usage?.outputTokens, 7);
+  } finally { fixture.cleanup(); }
+});
