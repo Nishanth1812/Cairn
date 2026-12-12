@@ -150,7 +150,8 @@ export async function indexRepositoryLocked(
       saveDirectories(db, buildingId, directories);
       if (chunkInsertTrigger) db.exec('DROP TRIGGER chunks_ai');
       for (const file of candidates) {
-        if (!file.unchanged) {
+        // Skipped files carry no symbols or chunks, so they are always written fresh rather than copied.
+        if (!file.unchanged || file.skipped) {
           const stored = storeFile(db, repoId, buildingId, file, now, storeStatements);
           symbolCount += stored.symbols;
           chunkCount += stored.chunks;
@@ -199,6 +200,8 @@ export function storeFile(db: Database.Database, repoId: string, generationId: n
   };
   const language = file.language ?? detectLanguage(file.path);
   const fileId = Number(statements.file.run(repoId, generationId, file.path, file.contentHash, Math.round(file.mtimeMs), file.sizeBytes, language ?? null, now).lastInsertRowid);
+  // A skipped file keeps only its row: its stat identity is what refresh compares, and it has no text to search.
+  if (file.skipped) return { symbols: 0, chunks: 0 };
   const symbols = extractSymbols(file.content, file.path);
   for (const symbol of symbols) statements.symbol.run(fileId, symbol.name, symbol.kind, symbol.startLine, symbol.endLine);
   const chunks = chunkText(file.content, symbols);
@@ -215,7 +218,7 @@ export function storeFile(db: Database.Database, repoId: string, generationId: n
 export function applyIndexChanges(db: Database.Database, repoId: string, generationId: number, changes: Array<{ path: string; file: CandidateFile | null; oldId?: number }>, removedIds: number[], now: string): void {
   const namesFor = db.prepare('SELECT name FROM symbols WHERE file_id = ?');
   const names = new Set<string>();
-  const affected = new Set(changes.filter(change => change.file).map(change => change.path));
+  const affected = new Set(changes.filter(change => change.file && !change.file.skipped).map(change => change.path));
   const ids = [...new Set([...removedIds, ...changes.flatMap(change => change.oldId === undefined ? [] : [change.oldId])])];
   for (const id of ids) for (const { name } of namesFor.all(id) as Array<{ name: string }>) names.add(name);
   const remove = db.prepare('DELETE FROM files WHERE id = ?');
