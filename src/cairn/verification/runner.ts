@@ -2,20 +2,51 @@ import { spawn } from 'node:child_process';
 import { getWorkingTreeStatus } from '../core/gitstate/gitRunner.js';
 import { redactSafe } from '../core/security/redactor.js';
 
-export interface VerificationRecord { command: string; exitCode: number; durationMs: number; outputTail: string; ranAt: string; changedFiles: string[] }
+export interface VerificationRecord {
+  command: string;
+  exitCode: number;
+  durationMs: number;
+  outputTail: string;
+  ranAt: string;
+  /** Union of the files dirty before the run and dirty after it. */
+  changedFiles: string[];
+  /** Files that were clean before the run and dirty after it: what the command itself changed. Absent on older records. */
+  changedDuringRun?: string[];
+}
 
-export async function runVerification(repoRoot: string, command: string, options: { timeoutMs?: number } = {}): Promise<VerificationRecord> {
-  const started = Date.now(), ranAt = new Date().toISOString(), timeoutMs = options.timeoutMs ?? 120_000;
+export interface ShellInvocation { file: string; args: string[]; windowsVerbatimArguments: boolean }
+
+/**
+ * How the command is handed to the shell. On Windows, cmd.exe `/s /c` strips the outer quotes and runs the rest
+ * as written, so the command must reach cmd unescaped. Node's default argument quoting would turn inner quotes into
+ * `\"`, which cmd does not understand, so `node -e "..."` would break. Verbatim arguments avoid that.
+ */
+export function shellInvocation(command: string, platform: NodeJS.Platform = process.platform, comspec = process.env.ComSpec): ShellInvocation {
+  if (platform === 'win32') return { file: comspec || 'cmd.exe', args: ['/d', '/s', '/c', `"${command}"`], windowsVerbatimArguments: true };
+  return { file: '/bin/sh', args: ['-c', command], windowsVerbatimArguments: false };
+}
+
+async function changedSnapshot(repoRoot: string): Promise<string[]> {
   const status = await getWorkingTreeStatus(repoRoot).catch(() => ({ staged: [], unstaged: [], untracked: [] }));
-  const changedFiles = [...new Set([...status.staged, ...status.unstaged, ...status.untracked])].sort();
+  return [...new Set([...status.staged, ...status.unstaged, ...status.untracked])].sort();
+}
+
+function runShell(repoRoot: string, command: string, timeoutMs: number): Promise<{ exitCode: number; output: string }> {
   return new Promise((resolve) => {
-    const shell = process.platform === 'win32' ? process.env.ComSpec ?? 'cmd.exe' : '/bin/sh';
-    const shellArgs = process.platform === 'win32' ? ['/d', '/s', '/c', command] : ['-c', command];
-    const child = spawn(shell, shellArgs, { cwd: repoRoot, detached: process.platform !== 'win32', windowsHide: true, stdio: ['ignore', 'pipe', 'pipe'] });
+    const invocation = shellInvocation(command);
+    const child = spawn(invocation.file, invocation.args, {
+      cwd: repoRoot,
+      detached: process.platform !== 'win32',
+      windowsHide: true,
+      windowsVerbatimArguments: invocation.windowsVerbatimArguments,
+      stdio: ['ignore', 'pipe', 'pipe'],
+    });
     let output = '', settled = false, timedOut = false;
     const finish = (exitCode: number) => {
-      if (settled) return; settled = true; clearTimeout(timer);
-      resolve({ command, exitCode, durationMs: Date.now() - started, outputTail: redactSafe(Buffer.from(output).subarray(-4096).toString('utf8')), ranAt, changedFiles });
+      if (settled) return;
+      settled = true;
+      clearTimeout(timer);
+      resolve({ exitCode, output });
     };
     const killTree = () => {
       if (process.platform === 'win32' && child.pid) spawn('taskkill', ['/PID', String(child.pid), '/T', '/F'], { windowsHide: true, stdio: 'ignore' }).unref();
@@ -28,4 +59,22 @@ export async function runVerification(repoRoot: string, command: string, options
     child.once('error', (error) => { output += `\n${error.message}`; finish(127); });
     child.once('close', (code) => finish(timedOut ? 124 : code ?? 1));
   });
+}
+
+export async function runVerification(repoRoot: string, command: string, options: { timeoutMs?: number } = {}): Promise<VerificationRecord> {
+  const started = Date.now(), ranAt = new Date().toISOString(), timeoutMs = options.timeoutMs ?? 120_000;
+  // Snapshot before and after: a formatter or codegen step writes files only while the command runs.
+  const before = await changedSnapshot(repoRoot);
+  const { exitCode, output } = await runShell(repoRoot, command, timeoutMs);
+  const after = await changedSnapshot(repoRoot);
+  const beforeSet = new Set(before);
+  return {
+    command,
+    exitCode,
+    durationMs: Date.now() - started,
+    outputTail: redactSafe(Buffer.from(output).subarray(-4096).toString('utf8')),
+    ranAt,
+    changedFiles: [...new Set([...before, ...after])].sort(),
+    changedDuringRun: after.filter((file) => !beforeSet.has(file)),
+  };
 }
