@@ -138,6 +138,12 @@ function duration(value: string | undefined): string | undefined {
   return new Date(Date.now() - Number(match[1]) * factors[match[2]!.toLowerCase()]!).toISOString();
 }
 function isHarness(value: string | undefined): value is Harness { return ['claude-code', 'codex', 'opencode', 't3'].includes(value ?? ''); }
+// One word is already a shell command (the caller quoted it). Several words are argv entries: quote each one that holds whitespace or quotes.
+function shellCommand(words: string[]): string {
+  if (words.length <= 1) return words[0] ?? '';
+  const quote = (word: string) => process.platform === 'win32' ? `"${word.replace(/"/g, '\\"')}"` : `'${word.replace(/'/g, "'\\''")}'`;
+  return words.map((word) => /[\s"']/.test(word) ? quote(word) : word).join(' ');
+}
 function commandOnPath(name: string): boolean {
   const extensions = process.platform === 'win32' ? (process.env.PATHEXT ?? '.EXE;.CMD;.BAT').split(';') : [''];
   return (process.env.PATH ?? '').split(delimiter).some((dir) => extensions.some((extension) => existsSync(join(dir, `${name}${extension}`))));
@@ -146,8 +152,10 @@ function commandOnPath(name: string): boolean {
 export async function runCommand(args: string[], compactOutput = false): Promise<Result> {
   const [group, sub, ...rest] = args;
   validateFlags(args);
+  // `context verify` is the verify command; a bare `context verify` stays a search for the word.
+  if (group === 'context' && sub === 'verify' && (args.includes('--') || args.includes('--suggest'))) return runCommand(['verify', ...args.slice(2)], compactOutput);
   if (group === 'verify') {
-    const separator = args.indexOf('--'), command = separator < 0 ? '' : args.slice(separator + 1).join(' ');
+    const separator = args.indexOf('--'), command = separator < 0 ? '' : shellCommand(args.slice(separator + 1));
     const root = await getGitRoot(process.cwd()); if (!root) fail('Current directory is not a Git repository.', 3);
     const db = database();
     try {

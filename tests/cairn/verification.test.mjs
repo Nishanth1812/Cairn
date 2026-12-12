@@ -209,3 +209,17 @@ test('verify without --task creates a Verification task that holds the record', 
     assert.ok(db.prepare("SELECT 1 FROM tasks WHERE title = 'Verification'").get());
   } finally { db.close(); }
 });
+
+test('context verify runs the same command as verify', () => {
+  const dir = registered();
+  const record = json(cli(dir, ['context', 'verify', '--json', '--', 'node -v'])).data;
+  assert.equal(record.exitCode, 0, JSON.stringify(record));
+});
+
+test('verify keeps words that were separate argv entries intact, including spacing and quote characters', () => {
+  const dir = registered();
+  const result = cli(dir, ['verify', '--json', '--', 'node', '-e', "console.log('two  words', \"q\")"]);
+  const record = json(result).data;
+  assert.equal(record.exitCode, 0, JSON.stringify(record));
+  assert.match(record.outputTail, /two  words q/);
+});
