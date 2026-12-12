@@ -4,7 +4,7 @@ import assert from 'node:assert/strict';
 import { execFileSync, spawn, spawnSync } from 'node:child_process';
 import { copyFileSync, existsSync, mkdirSync, mkdtempSync, readFileSync, realpathSync, rmSync, writeFileSync } from 'node:fs';
 import { tmpdir } from 'node:os';
-import { join, resolve } from 'node:path';
+import { dirname, join, resolve } from 'node:path';
 import { once } from 'node:events';
 import { after, before, test } from 'node:test';
 
@@ -12,7 +12,11 @@ const BIN = resolve('dist/context.js');
 const root = realpathSync.native(mkdtempSync(join(tmpdir(), 'cairn-fix-')));
 const home = mkdtempSync(join(tmpdir(), 'cairn-fix-home-'));
 const env = { ...process.env, CLAUDE_CODE_SESSION_ID: undefined, TEMP: join(home, 't'), TMP: join(home, 't'), TMPDIR: join(home, 't'), HOME: home, USERPROFILE: home, APPDATA: join(home, 'r'), LOCALAPPDATA: join(home, 'l'), XDG_CONFIG_HOME: join(home, 'c'), XDG_STATE_HOME: join(home, 's'), XDG_CACHE_HOME: join(home, 'k') };
-const configFile = process.platform === 'win32' ? join(home, 'r', 'weft', 'config.json') : join(home, 'c', 'weft', 'config.json');
+const configFile = process.platform === 'win32'
+  ? join(home, 'r', 'weft', 'config.json')
+  : process.platform === 'darwin'
+    ? join(home, 'Library', 'Application Support', 'weft', 'config.json')
+    : join(home, 'c', 'weft', 'config.json');
 const cli = (cwd, args) => spawnSync('node', ['--no-warnings', BIN, ...args], { cwd, env, encoding: 'utf8' });
 // `--json` output is one object on stdout whatever the exit code, so failures can be inspected too.
 const json = (cwd, args) => { const out = cli(cwd, [...args, '--json']); return { status: out.status, stderr: out.stderr, body: JSON.parse(out.stdout) }; };
@@ -63,7 +67,7 @@ test('--refs without a symbol, or with two words, is a usage error that names bo
 });
 
 test('the file limit is applied before any indexing, so an over-limit search fails at once with the reason', () => {
-  mkdirSync(join(home, 'r', 'weft'), { recursive: true });
+  mkdirSync(dirname(configFile), { recursive: true });
   writeFileSync(configFile, JSON.stringify({ version: 1, repositories: [], autoOnboard: true, maxTrackedFiles: 3 }));
   assert.equal(cli(big, ['repos', 'register', big]).status, 0);
   const started = Date.now();

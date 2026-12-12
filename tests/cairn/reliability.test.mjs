@@ -10,7 +10,9 @@ import { after, before, test } from 'node:test';
 import { stateDbPath } from './stateDb.mjs';
 
 const BIN = resolve('dist/context.js');
-const root = realpathSync.native(mkdtempSync(join(tmpdir(), 'cairn-rel-')));
+// On macOS, OS tmpdir sits under /var -> /private/var which auto-onboarding protects; prefer RUNNER_TEMP or repo parent outside .git.
+const scratchRoot = process.platform === 'darwin' ? (process.env.RUNNER_TEMP || resolve('..')) : tmpdir();
+const root = realpathSync.native(mkdtempSync(join(scratchRoot, 'cairn-rel-')));
 const home = mkdtempSync(join(tmpdir(), 'cairn-home-'));
 const env = { ...process.env, CLAUDE_CODE_SESSION_ID: undefined, TEMP: join(home, 't'), TMP: join(home, 't'), TMPDIR: join(home, 't'), HOME: home, USERPROFILE: home, APPDATA: join(home, 'r'), LOCALAPPDATA: join(home, 'l'), XDG_CONFIG_HOME: join(home, 'c'), XDG_STATE_HOME: join(home, 's'), XDG_CACHE_HOME: join(home, 'k') };
 const run = (cwd, args, input = '') => execFileSync('node', ['--no-warnings', BIN, ...args], { cwd, env, input, encoding: 'utf8' });

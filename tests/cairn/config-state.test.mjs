@@ -3,7 +3,7 @@ import assert from 'node:assert/strict';
 import { execFileSync, spawnSync } from 'node:child_process';
 import { existsSync, mkdirSync, mkdtempSync, readFileSync, readdirSync, rmSync, writeFileSync } from 'node:fs';
 import { tmpdir } from 'node:os';
-import { join, resolve } from 'node:path';
+import { dirname, join, resolve } from 'node:path';
 import { pathToFileURL } from 'node:url';
 import { after, before, test } from 'node:test';
 import { stateDbPath } from './stateDb.mjs';
@@ -11,10 +11,14 @@ import { stateDbPath } from './stateDb.mjs';
 const BIN = resolve('dist/context.js');
 const home = mkdtempSync(join(tmpdir(), 'cairn-home-'));
 const env = { ...process.env, CLAUDE_CODE_SESSION_ID: undefined, HOME: home, USERPROFILE: home, APPDATA: join(home, 'r'), LOCALAPPDATA: join(home, 'l'), XDG_CONFIG_HOME: join(home, 'c'), XDG_STATE_HOME: join(home, 's'), XDG_CACHE_HOME: join(home, 'k') };
-const configFile = process.platform === 'win32' ? join(home, 'r', 'weft', 'config.json') : join(home, 'c', 'weft', 'config.json');
+const configFile = process.platform === 'win32'
+  ? join(home, 'r', 'weft', 'config.json')
+  : process.platform === 'darwin'
+    ? join(home, 'Library', 'Application Support', 'weft', 'config.json')
+    : join(home, 'c', 'weft', 'config.json');
 const cli = (args, extra = {}) => spawnSync('node', ['--no-warnings', BIN, ...args], { env: { ...env, ...extra }, encoding: 'utf8' });
 
-before(() => { mkdirSync(join(home, 'r', 'weft'), { recursive: true }); mkdirSync(join(home, 'c', 'weft'), { recursive: true }); });
+before(() => { mkdirSync(dirname(configFile), { recursive: true }); });
 after(() => { rmSync(home, { recursive: true, force: true, maxRetries: 30, retryDelay: 200 }); });
 
 test('a UTF-8 byte-order mark (PowerShell 5) does not hide the settings', () => {

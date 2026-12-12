@@ -15,11 +15,17 @@ const base = realpathSync.native(mkdtempSync(join(tmpdir(), 'cairn-devpulse-')))
 // Each test gets its own home, so repo names and ledger rows never leak between tests.
 const homes = [];
 let home, env, instructions;
+const configBase = (h) => process.platform === 'win32'
+  ? join(h, 'r')
+  : process.platform === 'darwin'
+    ? join(h, 'Library', 'Application Support')
+    : join(h, 'c');
+
 function freshHome() {
   home = mkdtempSync(join(tmpdir(), 'cairn-devpulse-home-'));
   homes.push(home);
   env = { ...process.env, CLAUDE_CODE_SESSION_ID: undefined, TEMP: join(home, 't'), TMP: join(home, 't'), TMPDIR: join(home, 't'), HOME: home, USERPROFILE: home, APPDATA: join(home, 'r'), LOCALAPPDATA: join(home, 'l'), XDG_CONFIG_HOME: join(home, 'c'), XDG_STATE_HOME: join(home, 's'), XDG_CACHE_HOME: join(home, 'k') };
-  instructions = join(process.platform === 'win32' ? join(home, 'r') : join(home, 'c'), 'weft', 'instructions');
+  instructions = join(configBase(home), 'weft', 'instructions');
   mkdirSync(join(home, 't'), { recursive: true });
   assert.equal(cli(['init', '--json']).status, 0);
 }
@@ -195,7 +201,7 @@ test('goals written with no existing intent file land in intent.md, and a retry 
   // A fresh home: no `init`, so no intent.md yet.
   const isolated = mkdtempSync(join(tmpdir(), 'cairn-devpulse-fresh-'));
   const freshEnv = { ...env, HOME: isolated, USERPROFILE: isolated, APPDATA: join(isolated, 'r'), LOCALAPPDATA: join(isolated, 'l'), XDG_CONFIG_HOME: join(isolated, 'c'), XDG_STATE_HOME: join(isolated, 's'), XDG_CACHE_HOME: join(isolated, 'k'), TEMP: isolated, TMP: isolated, TMPDIR: isolated };
-  const freshInstructions = join(process.platform === 'win32' ? join(isolated, 'r') : join(isolated, 'c'), 'weft', 'instructions');
+  const freshInstructions = join(configBase(isolated), 'weft', 'instructions');
   const dir = source({ 'goals.md': 'Only goals\n' });
   try {
     // No config.toml here, so the run exits 4 with a missing-config warning; the goals import is what matters.

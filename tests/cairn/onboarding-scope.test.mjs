@@ -10,8 +10,9 @@ import { after, before, test } from 'node:test';
 import { stateDbPath } from './stateDb.mjs';
 
 const BIN = resolve('dist/context.js');
-// The home folder is a temp folder of its own, so tests never touch the real one.
-const home = mkdtempSync(join(tmpdir(), 'cairn-home-'));
+// The home folder is a temp folder outside OS-protected /var on macOS and outside the git repo, so tests never touch the real one.
+const scratchRoot = process.platform === 'darwin' ? (process.env.RUNNER_TEMP || resolve('..')) : tmpdir();
+const home = mkdtempSync(join(scratchRoot, 'cairn-home-'));
 const env = { ...process.env, CLAUDE_CODE_SESSION_ID: undefined, TEMP: join(home, 't'), TMP: join(home, 't'), TMPDIR: join(home, 't'), HOME: home, USERPROFILE: home, APPDATA: join(home, 'r'), LOCALAPPDATA: join(home, 'l'), XDG_CONFIG_HOME: join(home, 'c'), XDG_STATE_HOME: join(home, 's'), XDG_CACHE_HOME: join(home, 'k') };
 const hook = (cwd, event) => spawnSync('node', ['--no-warnings', BIN, 'hook', event], { cwd, env, input: JSON.stringify({ session_id: 'scope', cwd }), encoding: 'utf8' });
 const registered = () => {
