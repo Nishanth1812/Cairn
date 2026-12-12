@@ -29,12 +29,13 @@ const allowed = (output) => output?.permissionDecision !== 'deny';
 const rowsFor = (session) => { const db = new Database(dbPath(), { readonly: true }); try { return db.prepare('SELECT tool FROM tool_calls WHERE session = ?').all(session); } finally { db.close(); } };
 
 before(() => {
-  mkdirSync(join(repo, '.git'));
+  execFileSync('git', ['init', '--quiet'], { cwd: repo, stdio: 'ignore' });
   mkdirSync(join(repo, 'src'));
   writeFileSync(join(repo, 'src', 'billing.js'), 'export function computeInvoiceTotal(items) {\n  return items.reduce((sum, item) => sum + item.price, 0);\n}\n');
   cli('init');
   writeFileSync(join(repo, 'src', 'large.js'), 'const row = 1;\n'.repeat(4000)); // over the 32 KB whole-read threshold
-  cli('search', 'computeInvoiceTotal'); // indexes and registers the repo; the hook only records against a registered one
+  cli('repos', 'register');
+  cli('index'); // indexes synchronously so the hook sees an active generation before the first test runs
 });
 after(() => { rmSync(repo, { recursive: true, force: true, maxRetries: 30, retryDelay: 200 }); rmSync(home, { recursive: true, force: true, maxRetries: 30, retryDelay: 200 }); });
 

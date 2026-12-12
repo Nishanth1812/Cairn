@@ -14,14 +14,14 @@ const home = mkdtempSync(join(tmpdir(), 'cairn-home-'));
 const env = { ...process.env, CLAUDE_CODE_SESSION_ID: undefined, HOME: home, USERPROFILE: home, APPDATA: join(home, 'r'), LOCALAPPDATA: join(home, 'l'), XDG_CONFIG_HOME: join(home, 'c'), XDG_STATE_HOME: join(home, 's'), XDG_CACHE_HOME: join(home, 'k') };
 const present = join(root, 'present');
 const gone = join(root, 'gone');
-const hook = (cwd) => spawnSync('node', ['--no-warnings', resolve('dist/context.js'), 'hook', 'session-start'], { cwd, env, input: JSON.stringify({ session_id: 'portfolio', cwd }), encoding: 'utf8' });
+const register = (cwd) => spawnSync('node', ['--no-warnings', BIN, 'repos', 'register'], { cwd, env, encoding: 'utf8' });
 
 before(() => {
   for (const dir of [present, gone]) { mkdirSync(dir, { recursive: true }); execFileSync('git', ['init', '-q'], { cwd: dir }); writeFileSync(join(dir, 'a.js'), '// TODO: tidy\n'); }
   mkdirSync(join(home, 't'), { recursive: true });
   spawnSync('node', ['--no-warnings', BIN, 'init'], { env, encoding: 'utf8' });
-  hook(present);
-  hook(gone);
+  assert.equal(register(present).status, 0);
+  assert.equal(register(gone).status, 0);
 });
 after(() => { rmSync(root, { recursive: true, force: true, maxRetries: 30, retryDelay: 200 }); rmSync(home, { recursive: true, force: true, maxRetries: 30, retryDelay: 200 }); });
 
