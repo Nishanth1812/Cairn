@@ -49,6 +49,13 @@ function fail(message: string, code: number): never { throw new CommandError(mes
 const paths = getUserPaths();
 const dbFile = join(paths.state, 'weft.db');
 let databaseElapsed = 0;
+// A group holding one repeated atom, itself repeated: `(a+)+`, `(\w*)*`, `([a-z]+)+`. Such patterns backtrack exponentially on near-miss lines.
+const NESTED_QUANTIFIER = /\((?:\?:)?(?:\\?.|\[[^\]]*\])[+*]\)[+*{]/;
+function checkRegexPattern(pattern: string): void {
+  try { new RegExp(pattern); } catch (error) { fail(`Invalid --regex pattern: ${(error as Error).message}`, 2); }
+  // The match loop is synchronous and cannot be interrupted, so a pattern that backtracks catastrophically is refused up front.
+  if (NESTED_QUANTIFIER.test(pattern)) fail(`--regex pattern "${pattern}" repeats a quantified group, such as (a+)+, which can take minutes on near-miss lines. Use a+ or a flat pattern instead.`, 2);
+}
 
 function reportTiming(phase: string, elapsed: number): void {
   if (process.env.CAIRN_TIMING === '1') process.stderr.write(`CAIRN_TIMING ${phase}=${elapsed.toFixed(1)}ms\n`);
@@ -71,9 +78,10 @@ function option(args: string[], name: string, fallback?: string): string | undef
 }
 function positional(args: string[]): string[] {
   const values: string[] = [];
-  const valued = new Set(['--name', '--limit', '--budget', '--scope', '--since', '--source', '--kind', '--refs', '--query', '--session', '--repo', '--path']);
+  const valued = new Set(['--name', '--limit', '--budget', '--scope', '--since', '--source', '--kind', '--refs', '--query', '--session', '--repo', '--path', '--harness']);
   for (let i = 0; i < args.length; i++) {
-    if (valued.has(args[i]!)) { i++; continue; }
+    // A valued flag consumes the next word only when it is a value, so `--refs` with no symbol does not swallow `--limit`.
+    if (valued.has(args[i]!)) { if (args[i + 1] !== undefined && !args[i + 1]!.startsWith('--')) i++; continue; }
     if (!args[i]!.startsWith('--')) values.push(args[i]!);
   }
   return values;
@@ -105,11 +113,18 @@ function repoRow(db: Database.Database, query?: string): { id: string; root_path
   const rows = db.prepare('SELECT id, root_path, display_name FROM repositories ORDER BY display_name').all() as Array<{ id: string; root_path: string; display_name: string }>;
   const norm = (p: string) => p.replace(/\\/g, '/').toLowerCase();
   const same = (a: string, b: string) => norm(a) === norm(b);
-  const match = query ? rows.find((row) => row.id === query || row.display_name.toLowerCase() === query.toLowerCase() || same(row.root_path, resolve(query)))
-    : rows.find((row) => same(row.root_path, root));
-  if (match) return match;
-  if (!query && !rows.length) fail('No repositories are registered. Run `cairn context repos register` first.', 3);
-  if (!query) fail(`Current directory is not registered: ${root}. Run from inside a git repo (it is indexed on first use), from a folder that holds git repos to search them all, or register it with \`cairn context repos register\`.`, 3);
+  if (!query) {
+    const here = rows.find((row) => same(row.root_path, root));
+    if (here) return here;
+    if (!rows.length) fail('No repositories are registered. Run `cairn context repos register` first.', 3);
+    fail(`Current directory is not registered: ${root}. Run from inside a git repo (it is indexed on first use), from a folder that holds git repos to search them all, or register it with \`cairn context repos register\`.`, 3);
+  }
+  // An exact name or id wins; a case-only match is used only when it is the sole candidate, so "API" never silently picks "api-2" or "Api".
+  const exact = rows.find((row) => row.id === query || row.display_name === query || same(row.root_path, resolve(query)));
+  if (exact) return exact;
+  const folded = rows.filter((row) => row.display_name.toLowerCase() === query.toLowerCase());
+  if (folded.length === 1) return folded[0]!;
+  if (folded.length > 1) fail(`Repository name is ambiguous: ${query} matches ${folded.map((row) => row.display_name).join(', ')}. Use the exact name.`, 2);
   fail(`Repository not found: ${query}`, 3);
 }
 function allRepos(db: Database.Database) {
@@ -207,15 +222,21 @@ export async function runCommand(args: string[], compactOutput = false): Promise
   }
   if (group === 'onboard') {
     const target = positional(args.slice(1))[0] ?? process.cwd();
-    const harnesses = (option(args, '--harness', 'claude-code') ?? 'claude-code').split(',');
+    // Without --harness both instruction files are written (the default). With it, only the files those harnesses read:
+    // claude-code reads CLAUDE.md; codex and opencode read AGENTS.md; t3 gets both, as `setup` does.
+    const harnessFlag = option(args, '--harness');
+    const harnesses = (harnessFlag ?? 'claude-code,codex').split(',');
     if (harnesses.some((value) => !isHarness(value))) fail('--harness must be claude-code, codex, opencode, or t3 (comma-separated)', 2);
+    const wantsClaude = harnessFlag === undefined || harnesses.some((value) => value === 'claude-code' || value === 't3');
+    const wantsAgents = harnessFlag === undefined || harnesses.some((value) => value === 'codex' || value === 'opencode' || value === 't3');
     const registered = await runCommand(['repos', 'register', target]);
     const repo = registered.data as { id: string };
     const indexed = await runCommand(['index', repo.id]);
     const root = await getGitRoot(target); if (!root) fail(`Not a Git repository: ${target}`, 3);
-    const instructions = await Promise.all([
-      syncClaudeInstructions(root, CLAUDE_CODE_GUIDELINES), syncCodexInstructions(root, CODEX_GUIDELINES),
-    ]);
+    const instructions = [
+      ...(wantsClaude ? [await syncClaudeInstructions(root, CLAUDE_CODE_GUIDELINES)] : []),
+      ...(wantsAgents ? [await syncCodexInstructions(root, CODEX_GUIDELINES)] : []),
+    ];
     return { code: 0, data: { registered: registered.data, indexed: indexed.data, instructions } };
   }
   if (group === 'instructions') {
@@ -227,7 +248,8 @@ export async function runCommand(args: string[], compactOutput = false): Promise
       action === 'check' ? checkInstructions(join(root, 'CLAUDE.md'), CLAUDE_CODE_GUIDELINES) : syncClaudeInstructions(root, CLAUDE_CODE_GUIDELINES, dry),
       action === 'check' ? checkInstructions(join(root, 'AGENTS.md'), CODEX_GUIDELINES) : syncCodexInstructions(root, CODEX_GUIDELINES, dry),
     ]);
-    const drift = action === 'check' ? checks.filter((item) => 'matches' in item && !item.matches).length : checks.filter((item) => 'modified' in item && item.modified).length;
+    // `check` and `sync --dry-run` exit 4 while files differ; a real `sync` has written them, so it exits 0.
+    const drift = action === 'check' ? checks.filter((item) => 'matches' in item && !item.matches).length : dry ? checks.filter((item) => 'modified' in item && item.modified).length : 0;
     return { code: drift ? 4 : 0, data: checks, warnings: drift ? [`${drift} instruction file(s) ${action === 'check' ? 'need synchronization' : 'would change'}.`] : [] };
   }
   if (group === 'repos') {
@@ -236,12 +258,16 @@ export async function runCommand(args: string[], compactOutput = false): Promise
       const db = database(false);
       try {
         const target = positional(rest)[0] ?? process.cwd(); const gitRoot = await getGitRoot(target); if (!gitRoot) fail(`Not a Git repository: ${target}`, 3);
-        const rootPath = await normalizeCanonicalPath(gitRoot); const name = option(rest, '--name', basename(rootPath))!;
+        const rootPath = await normalizeCanonicalPath(gitRoot);
+        // Two checkouts named "api" register as "api" and "api-2", as auto-onboarding does; an explicit --name must be unique.
+        const explicitName = option(rest, '--name'), base = explicitName ?? basename(rootPath);
         const registered = db.transaction(() => {
           const existing = db.prepare('SELECT id, root_path, display_name FROM repositories WHERE lower(root_path) = lower(?)').get(rootPath) as { id: string; root_path: string; display_name: string } | undefined;
           if (existing) return { code: 0, data: existing };
-          const conflict = db.prepare('SELECT 1 FROM repositories WHERE display_name = ?').get(name);
-          if (conflict) fail(`Repository name already registered: ${name}`, 2);
+          const taken = db.prepare('SELECT 1 FROM repositories WHERE display_name = ?');
+          let name = base;
+          if (explicitName !== undefined && taken.get(name)) fail(`Repository name already registered: ${name}`, 2);
+          for (let n = 2; taken.get(name); n++) name = `${base}-${n}`;
           const id = randomUUID(); const now = new Date().toISOString();
           db.prepare('INSERT INTO repositories (id, root_path, display_name, created_at, last_seen_at) VALUES (?, ?, ?, ?, ?)').run(id, rootPath, name, now, now);
           return { code: 0, data: { id, rootPath, name } };
@@ -266,18 +292,28 @@ export async function runCommand(args: string[], compactOutput = false): Promise
     const db = database(); try { const repo = repoRow(db, positional(args.slice(1))[0]); const config = await loadConfig(); const note = await indexWithinLimit(repo.root_path, config.maxTrackedFiles, db, repo.id); return note ? { code: 0, data: { skipped: true, note } } : { code: 0, data: await indexRepository(db, repo.id, repo.root_path, { force: args.includes('--force') }) }; } finally { db.close(); }
   }
   if (group === 'search' || group === 'context') {
-    const refsName = option(args, '--refs');
-    if (refsName && group !== 'search') fail('--refs is available with search only.', 2);
+    // `--refs <symbol>` takes the symbol inline; `search "<symbol>" --refs`, the form agents were taught, takes it from the query words.
+    const refsAt = args.indexOf('--refs');
+    const refsMode = refsAt >= 0;
+    const refsInline = refsMode && args[refsAt + 1] !== undefined && !args[refsAt + 1]!.startsWith('--') ? args[refsAt + 1] : undefined;
+    if (refsMode && group !== 'search') fail('--refs is available with search only.', 2);
     const values = positional(args.slice(1));
-    if (!values.length && !refsName) fail(`Usage: cairn context ${group} <query> [repo]`, 2);
+    if (!values.length && refsInline === undefined) fail(refsMode ? 'Usage: cairn context search --refs <symbol> [repo], or cairn context search "<symbol>" --refs [repo]' : `Usage: cairn context ${group} <query> [repo]`, 2);
     await mkdir(paths.state, { recursive: true }); // first use on a fresh machine needs no separate init
     const db = database(false); try {
       const explicitRepo = option(args, '--repo');
       const last = values.at(-1);
-      const repoIndex = !explicitRepo && last && values.length > (refsName ? 0 : 1) && db.prepare('SELECT 1 FROM repositories WHERE display_name = ? OR id = ?').get(last, last) ? values.length - 1 : -1;
+      const cwdRepo = (() => { try { return repoRow(db); } catch { return undefined; } })();
+      const namesRepo = !explicitRepo && last !== undefined && values.length > (refsInline !== undefined ? 0 : 1) && !!db.prepare('SELECT 1 FROM repositories WHERE display_name = ? OR id = ?').get(last, last);
+      // Inside a registered checkout the trailing word is part of the query ("user login" run in repo login searches both words); elsewhere it selects the repo.
+      const repoIndex = namesRepo && !cwdRepo ? values.length - 1 : -1;
       const repoArg = explicitRepo ?? (repoIndex < 0 ? undefined : values[repoIndex]);
-      const query = refsName ?? values.filter((_value, index) => index !== repoIndex).join(' ');
+      const query = refsInline ?? values.filter((_value, index) => index !== repoIndex).join(' ');
       if (!query) fail(`Usage: cairn context ${group} <query> [repo]`, 2);
+      if (group === 'search' && args.includes('--regex')) checkRegexPattern(query); // before any indexing: a bad pattern costs nothing
+      const indexingNotices: string[] = []; // lines printed as warnings with the result, not failures
+      if (namesRepo && cwdRepo) indexingNotices.push(`"${last}" is part of the query because this folder is inside ${cwdRepo.display_name}; use --repo ${last} to search that repository.`);
+      if (namesRepo && !cwdRepo) indexingNotices.push(`Searching repository ${last}: the last word was taken as the repository name. Use --repo to choose another.`);
       let repos: Array<ReturnType<typeof repoRow>>;
       try { repos = [repoRow(db, repoArg)]; } catch (error) {
         // An unregistered git checkout (a new clone or worktree) is registered and indexed on first use instead of failing.
@@ -294,16 +330,18 @@ export async function runCommand(args: string[], compactOutput = false): Promise
           if (!onboarding.onboarded) throw error;
           repos = [repoRow(db, undefined)];
         }
-        const maxTrackedFiles = (await loadConfig()).maxTrackedFiles, usable: typeof repos = [], notes: string[] = [];
-        for (const candidate of repos) {
-          const indexed = db.prepare('SELECT active_generation AS generation FROM repo_index_state WHERE repo_id = ?').get(candidate.id) as { generation: number | null } | undefined;
-          const note = indexed?.generation == null ? await indexWithinLimit(candidate.root_path, maxTrackedFiles, db, candidate.id) : null;
-          if (note) notes.push(`${candidate.display_name}: ${note}`); else usable.push(candidate);
-        }
-        if (!usable.length) fail(notes.join(' '), 3);
-        repos = usable;
       }
-      const indexingNotices: string[] = [];
+      // The tracked-file limit applies on every path and before any refresh: an over-limit repo that is not indexed yet is
+      // reported at once, instead of starting a background index that exits and leaves the search waiting.
+      const maxTrackedFiles = (await loadConfig()).maxTrackedFiles, usable: typeof repos = [], skipped: string[] = [];
+      for (const candidate of repos) {
+        const indexed = db.prepare('SELECT active_generation AS generation FROM repo_index_state WHERE repo_id = ?').get(candidate.id) as { generation: number | null } | undefined;
+        const note = indexed?.generation == null ? await indexWithinLimit(candidate.root_path, maxTrackedFiles, db, candidate.id) : null;
+        if (note) skipped.push(`${candidate.display_name}: ${note} Raise maxTrackedFiles in ${join(paths.config, 'config.json')} and retry.`); else usable.push(candidate);
+      }
+      if (!usable.length) fail(skipped.join(' '), 3);
+      repos = usable;
+      indexingNotices.push(...skipped);
       const refreshStarted = performance.now();
       for (const repo of repos) {
         try { await refreshIndex(db, repo.id, repo.root_path, { reindex: true }); }
@@ -331,21 +369,22 @@ export async function runCommand(args: string[], compactOutput = false): Promise
         const warnings = [...indexingNotices, ...(omitted ? [`${omitted} more results omitted (raise --limit or --budget)`] : [])];
         return { code: 0, data, ...(warnings.length ? { warnings } : {}) };
       };
-      const limit = requireCount(option(args, '--limit'), '--limit', refsName ? 100 : 20);
+      const limit = requireCount(option(args, '--limit'), '--limit', refsMode ? 100 : 20);
       const budget = requireCount(option(args, '--budget'), '--budget', group === 'context' ? 1000 : 1500);
       // Every lookup mode stops at the token budget, so a broad query cannot return tens of thousands of tokens; the first item always fits.
       const fit = <T>(items: T[], text: (item: T) => string): T[] => { let used = 0; const kept: T[] = []; for (const item of items) { used += estimateTokens(text(item)); if (kept.length && used > budget) break; kept.push(item); } return kept; };
       const rankedHits = (count: number) => repos.flatMap((repo) => rankCandidates(searchChunks(db, repo.id, query, count), query).map((hit) => prefixed(repo, hit))).sort((a, b) => b.score - a.score);
-      if (group === 'search' && refsName) {
-        if (values.length > (repoIndex < 0 ? 0 : 1)) fail('Usage: cairn context search --refs <symbol> [repo]', 2);
-        const all = repos.flatMap((repo) => searchReferences(db, repo.id, refsName).map((hit) => prefixed(repo, hit)));
+      if (group === 'search' && refsMode) {
+        // Inline form: only an optional repo may follow. Query-word form: exactly one word is the symbol, plus an optional repo.
+        const extra = values.length - (repoIndex < 0 ? 0 : 1);
+        if (refsInline !== undefined ? extra > 0 : extra !== 1 || /\s/.test(query)) fail('Usage: cairn context search --refs <symbol> [repo], or cairn context search "<symbol>" --refs [repo]', 2);
+        const all = repos.flatMap((repo) => searchReferences(db, repo.id, query).map((hit) => prefixed(repo, hit)));
         const shown = fit(all.slice(0, limit), (hit) => `${hit.path}:${hit.line} [${hit.referenceKind}] ${hit.groupName}`);
         const formatted = formatReferences(shown, all.length);
         return respond(compactOutput ? formatted : shown, formatted, shown, all.length - shown.length);
       }
       if (group === 'search' && (args.includes('--exact') || args.includes('--regex'))) {
         const regex = args.includes('--regex'), within = option(args, '--path')?.replace(/\\/g, '/').toLowerCase();
-        if (regex) { try { new RegExp(query); } catch (error) { fail(`Invalid --regex pattern: ${(error as Error).message}`, 2); } }
         const all = repos.flatMap((repo) => exactMatches(db, repo.id, query, regex).map((match) => prefixed(repo, match))).filter((match) => !within || match.path.toLowerCase().includes(within)), shownMatches = fit(all.slice(0, requireCount(option(args, '--limit'), '--limit', 100)), (match) => formatExact([match], 1));
         const formatted = formatExact(shownMatches, all.length, all.slice(shownMatches.length));
         return respond(compactOutput ? formatted : shownMatches, formatted, shownMatches, all.length - shownMatches.length);
@@ -446,12 +485,12 @@ export async function runCommand(args: string[], compactOutput = false): Promise
     } finally { db.close(); }
   }
   if (group === 'feedback') {
-    // The gate reads these rows: an agent that filed verified feedback may run more lookups.
+    // Filed reports are kept for `feedback list`/`replay` and for the stats quality counters.
     const note = positional(args.slice(1)).join(' ').trim(), kind = option(args, '--kind'), query = option(args, '--query'), session = option(args, '--session');
     if (!note || !['miss', 'bad_output', 'error'].includes(kind ?? '') || !query) fail('Usage: cairn context feedback "<what went wrong>" --kind miss|bad_output|error --query "<the cairn context search you ran>" [--session <key>] [--repo <name>]', 2);
-    if (note.length < 20 || note.split(/\s+/).length < 4) fail('Feedback needs what went wrong in at least four words and 20 characters, e.g. the query and what came back.', 2); // the gate trusts feedback, so a one-word note must not unlock it
+    if (note.length < 20 || note.split(/\s+/).length < 4) fail('Feedback needs what went wrong in at least four words and 20 characters, e.g. the query and what came back.', 2); // a one-word note carries no information for the review loop
     const db = database(); try {
-      // Feedback must answer a lookup this Claude session really ran through Cairn Context, so a made-up query cannot unlock the gate. Session keys are "<session id>-<agent id>"; lookups record "<session id>-".
+      // Feedback must answer a lookup this Claude session really ran through Cairn Context, so a made-up query cannot be filed as evidence. Session keys are "<session id>-<agent id>"; lookups record "<session id>-".
       // Without a session key (Codex has none) the search must have run in the last hour.
       const ran = session
         ? db.prepare("SELECT 1 FROM tool_calls WHERE tool IN ('search', 'context') AND query = ? AND session = ? LIMIT 1").get(redactSafe(query), `${session.replace(/-[^-]*$/, '')}-`)
@@ -533,7 +572,8 @@ function validateFlags(args: string[]): void {
     if (arg === '--') break;
     if (!arg.startsWith('--')) continue;
     if (!known.has(arg)) fail(`Unknown option: ${arg}`, 2);
-    if (valueFlags.has(arg) && (!args[i + 1] || args[i + 1]!.startsWith('--'))) fail(`${arg} requires a value`, 2);
+    // --refs may stand alone: `search "<symbol>" --refs` takes its symbol from the query words.
+    if (valueFlags.has(arg) && arg !== '--refs' && (!args[i + 1] || args[i + 1]!.startsWith('--'))) fail(`${arg} requires a value`, 2);
   }
 }
 
