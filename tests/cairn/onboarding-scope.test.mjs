@@ -1,7 +1,7 @@
 // Black-box tests for auto-onboarding scope: repos under the home folder are projects, the home folder itself is not,
 // and a session start never starts an indexer for the repos it registers.
 import assert from 'node:assert/strict';
-import { spawnSync } from 'node:child_process';
+import { execFileSync, spawnSync } from 'node:child_process';
 import Database from 'better-sqlite3';
 import { existsSync, mkdirSync, mkdtempSync, rmSync, writeFileSync } from 'node:fs';
 import { tmpdir } from 'node:os';
@@ -22,7 +22,8 @@ const registered = () => {
 
 before(() => {
   mkdirSync(join(home, 't'), { recursive: true });
-  mkdirSync(join(home, 'code', 'app', '.git'), { recursive: true });
+  mkdirSync(join(home, 'code', 'app'), { recursive: true });
+  execFileSync('git', ['init', '-q'], { cwd: join(home, 'code', 'app') }); // a real repository: session start reads its git status
   writeFileSync(join(home, 'code', 'app', 'index.js'), 'export const answer = 42;\n');
 });
 after(() => { rmSync(home, { recursive: true, force: true, maxRetries: 30, retryDelay: 200 }); });
