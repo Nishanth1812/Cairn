@@ -26,10 +26,11 @@ export function openDatabase(stateDir: string = getUserPaths().state, options: O
   if (path !== ':memory:') mkdirSync(stateDir, { recursive: true });
   const db = new Database(path);
   try {
+    // Set busy_timeout first: switching a brand-new DB to WAL takes an exclusive lock, and two racing openers fail immediately at the default timeout of 0.
+    db.pragma(`busy_timeout = ${busyTimeoutMs}`);
     db.pragma('foreign_keys = ON');
     db.pragma('journal_mode = WAL');
     db.pragma('synchronous = NORMAL');
-    db.pragma(`busy_timeout = ${busyTimeoutMs}`);
     return db;
   } catch (error) {
     db.close();
