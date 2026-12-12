@@ -92,3 +92,17 @@ for (const [label, line, value] of credentialAssignments) {
     assert.doesNotMatch(redacted, new RegExp(value));
   });
 }
+
+test('scanning a long run of letters or base64 stays linear (no quadratic connection-string backtracking)', () => {
+  const blob = `${'a'.repeat(60000)}Qk9+${'b'.repeat(60000)} done`;
+  const started = performance.now();
+  scanner.redactSecrets(blob);
+  const elapsed = performance.now() - started;
+  assert.ok(elapsed < 2000, `scan took ${Math.round(elapsed)} ms`);
+});
+
+test('a connection string with credentials is still redacted after the scheme pattern is anchored', () => {
+  const redacted = scanner.redactSecrets('db postgres://user:hunter2@db:5432/app and https://svc:pw@example.test');
+  assert.match(redacted, /\[REDACTED_SECRET:connection-string\]/);
+  assert.doesNotMatch(redacted, /hunter2|svc:pw/);
+});

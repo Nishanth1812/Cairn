@@ -43,7 +43,9 @@ const patterns: readonly Pattern[] = [
   // A bare value must be a single token of 16+ characters that is not a call, member access or index: `token = getToken();` stays readable.
   { type: 'generic-credential', regex: /(?<!REDACTED_)(?:api[_-]?key|apikey|secret|token|password|passwd)["']?\s*[:=]\s*([A-Za-z0-9_\-+/=]{16,})(?![A-Za-z0-9_\-+/=(\[]|\.[A-Za-z_]\w*[(.\[])/gi, accept: looksLikeBareCredential },
   { type: 'connection-string', regex: /(?:(?:postgres(?:ql)?|mysql|mongodb(?:\+srv)?|redis):\/\/)[^\s:@/]+:[^\s@/]+@[^\s]*/gi },
-  { type: 'connection-string', regex: /[a-z][a-z0-9+.\-]*:\/\/[^\s:@/]+:[^\s@/]+@/gi },
+  // The lookbehind lets a scheme start only at its first character. Without it, every letter inside a long run restarts the
+  // scheme scan, which is quadratic on large base64 or minified text.
+  { type: 'connection-string', regex: /(?<![a-z0-9+.\-])[a-z][a-z0-9+.\-]*:\/\/[^\s:@/]+:[^\s@/]+@/gi },
   { type: 'bearer-token', regex: /Authorization:\s*Bearer\s+[a-zA-Z0-9_\-.]+/gi },
 ];
 
