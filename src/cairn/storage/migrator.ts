@@ -284,7 +284,8 @@ export function migrate(db: Database.Database, now: () => string = () => new Dat
       ran.push(migration.version);
     }
   }).immediate();
-  if (ran.includes(11) && options.vacuum !== false) {
+  // Only upgraded pre-v11 databases hold reclaimed bloat from dropped FTS columns; fresh DBs need no VACUUM lock.
+  if (ran.includes(11) && !ran.includes(1) && options.vacuum !== false) {
     db.pragma('wal_checkpoint(TRUNCATE)');
     db.exec('VACUUM');
   }

@@ -8,6 +8,21 @@ import { getUserPaths } from '../config/paths.js';
 // Claude Code turn and degrades to "skip and log" on SQLITE_BUSY instead.
 export const CLI_BUSY_TIMEOUT_MS = 5000;
 export const HOOK_BUSY_TIMEOUT_MS = 250;
+const WAIT_BUF = new Int32Array(new SharedArrayBuffer(4));
+
+function enableWal(db: Database.Database, busyTimeoutMs: number): void {
+  // SQLite can return SQLITE_BUSY immediately (ignoring busy_timeout) when two openers race switching a fresh DB to WAL.
+  const deadline = Date.now() + busyTimeoutMs;
+  for (;;) {
+    try {
+      if (db.pragma('journal_mode', { simple: true }) !== 'wal') db.pragma('journal_mode = WAL');
+      return;
+    } catch (error) {
+      if ((error as { code?: string }).code !== 'SQLITE_BUSY' || Date.now() >= deadline) throw error;
+      Atomics.wait(WAIT_BUF, 0, 0, 15);
+    }
+  }
+}
 
 export interface OpenDatabaseOptions {
   busyTimeoutMs?: number;
@@ -26,10 +41,9 @@ export function openDatabase(stateDir: string = getUserPaths().state, options: O
   if (path !== ':memory:') mkdirSync(stateDir, { recursive: true });
   const db = new Database(path);
   try {
-    // Set busy_timeout first: switching a brand-new DB to WAL takes an exclusive lock, and two racing openers fail immediately at the default timeout of 0.
     db.pragma(`busy_timeout = ${busyTimeoutMs}`);
     db.pragma('foreign_keys = ON');
-    db.pragma('journal_mode = WAL');
+    if (path !== ':memory:') enableWal(db, busyTimeoutMs);
     db.pragma('synchronous = NORMAL');
     return db;
   } catch (error) {
