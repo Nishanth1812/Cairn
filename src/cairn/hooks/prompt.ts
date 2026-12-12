@@ -109,7 +109,7 @@ export function searchesOutsideRepo(command: string, cwd: string, root: string |
     const tokens = (beforePipe(segment).match(/"[^"]*"|'[^']*'|\S+/g) ?? []).filter((token) => !/^\d*[<>&]/.test(token));
     const grepLike = /^(?:(?:sudo|xargs)\s+)?(?:e?grep|fgrep|rg|ag)(?=\s|$)/.test(segment);
     // find takes its paths before the first expression; grep, rg and ag take the pattern first, then paths, with flags anywhere.
-    // `-e PATTERN` and flag values (`-A 3`) read as extra operands, which can only keep a search gated, never exempt one.
+    // `-e PATTERN` and flag values (`-A 3`) read as extra operands, which can only keep a search eligible for an advisory, never exempt one.
     const words = tokens.slice(1);
     const operands = grepLike ? words.filter((token) => !token.startsWith('-')).slice(1) : words.slice(0, Math.max(0, words.findIndex((token) => /^[-!(]/.test(token)) === -1 ? words.length : words.findIndex((token) => /^[-!(]/.test(token))));
     const paths = operands.map((token) => token.replace(/^["']|["']$/g, ''));
