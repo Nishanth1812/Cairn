@@ -1,11 +1,11 @@
 import type Database from 'better-sqlite3';
 import { spawn } from 'node:child_process';
-import { createHash, randomUUID } from 'node:crypto';
+import { randomUUID } from 'node:crypto';
 import { existsSync, readFileSync, rmSync, writeFileSync } from 'node:fs';
 import { stat } from 'node:fs/promises';
 import { basename, dirname, join, resolve } from 'node:path';
 import { getHeadCommit } from '../core/gitstate/gitRunner.js';
-import { applyIndexChanges, INDEX_SCHEMA_VERSION, indexRepository, indexRepositoryLocked, indexWaitBudgetMs, IndexingInProgress, withIndexLock } from './indexer.js';
+import { applyIndexChanges, backgroundLockPath, clearDeadBackgroundLock, indexLockPath, INDEX_SCHEMA_VERSION, indexRepository, indexRepositoryLocked, indexWaitBudgetMs, IndexingInProgress, withIndexLock } from './indexer.js';
 import { MAX_CONCURRENT_READS, mapLimited, readCandidate } from './walker.js';
 import type { Stats } from 'node:fs';
 
@@ -40,20 +40,16 @@ function gitHeadPath(root: string): string | undefined {
     return gitDir ? join(resolve(root, gitDir), 'HEAD') : undefined;
   } catch { return undefined; }
 }
-function backgroundLockPath(db: Database.Database, repoId: string): string {
-  return `${db.name}.${createHash('sha1').update(repoId).digest('hex')}.background.lock`;
-}
 
 function startBackgroundIndex(db: Database.Database, repoId: string): void {
   if (db.name === ':memory:' || !process.argv[1] || !existsSync(process.argv[1])) return;
-  const id = createHash('sha1').update(repoId).digest('hex');
-  const writerLock = `${db.name}.${id}.index.lock`;
+  const writerLock = indexLockPath(db.name, repoId);
   try {
     const lock = JSON.parse(readFileSync(writerLock, 'utf8')) as { pid?: number };
     if (alive(lock.pid)) return;
   } catch { /* No active indexer. */ }
 
-  const backgroundLock = backgroundLockPath(db, repoId);
+  const backgroundLock = backgroundLockPath(db.name, repoId);
   for (;;) {
     try { writeFileSync(backgroundLock, JSON.stringify({ pid: process.pid, at: Date.now() }), { flag: 'wx' }); break; }
     catch (error) {
@@ -77,11 +73,11 @@ function startBackgroundIndex(db: Database.Database, repoId: string): void {
 }
 
 async function waitForBackgroundExit(db: Database.Database, repoId: string, deadline: number): Promise<void> {
-  const lockPath = backgroundLockPath(db, repoId);
+  const lockPath = backgroundLockPath(db.name, repoId);
   while (Date.now() < deadline) {
     let pid: number | undefined;
     try { pid = (JSON.parse(readFileSync(lockPath, 'utf8')) as { pid?: number }).pid; } catch { return; }
-    if (!alive(pid)) return;
+    if (!alive(pid)) { await clearDeadBackgroundLock(db.name, repoId, (candidate) => alive(candidate)); return; }
     await new Promise(resolve => setTimeout(resolve, Math.min(50, deadline - Date.now())));
   }
   throw new IndexingInProgress('The background index is still finishing.');

@@ -75,9 +75,10 @@ test('concurrent first lookups return a bounded indexing notice and share one in
       const repoId = db.prepare('SELECT id FROM repositories LIMIT 1').get().id;
       backgroundLock = `${dbPath}.${createHash('sha1').update(repoId).digest('hex')}.background.lock`;
     } finally { db.close(); }
-    const pid = JSON.parse(readFileSync(backgroundLock, 'utf8')).pid;
-    let workerRunning = true;
-    for (let tries = 0; tries < 100; tries++) {
+    // The worker removes its own marker on exit, so a marker still present must name a process that is gone.
+    const pid = existsSync(backgroundLock) ? JSON.parse(readFileSync(backgroundLock, 'utf8')).pid : undefined;
+    let workerRunning = pid !== undefined;
+    for (let tries = 0; pid !== undefined && tries < 100; tries++) {
       workerRunning = process.platform === 'win32'
         ? execFileSync('tasklist', ['/FI', `PID eq ${pid}`, '/FO', 'CSV', '/NH'], { encoding: 'utf8' }).includes(`"${pid}"`)
         : (() => { try { process.kill(pid, 0); return true; } catch { return false; } })();
@@ -85,6 +86,7 @@ test('concurrent first lookups return a bounded indexing notice and share one in
       await new Promise(resolve => setTimeout(resolve, 50));
     }
     assert.equal(workerRunning, false, 'the detached index worker must exit after releasing the writer lock');
+    assert.equal(existsSync(backgroundLock), false, 'the finished worker must remove its background marker');
   } finally {
     rmSync(repo, { recursive: true, force: true, maxRetries: 30, retryDelay: 200 });
     rmSync(home, { recursive: true, force: true, maxRetries: 30, retryDelay: 200 });
