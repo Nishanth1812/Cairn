@@ -28,9 +28,11 @@ export async function ensureRepoOnboarded(cwd: string, options: { stateDir?: str
   const home = resolve(options.home ?? homedir()), paths = getUserPaths();
   const normalize = (path: string) => resolve(path).replace(/\\/g, '/').toLowerCase().replace(/\/$/, '');
   const within = (path: string, base: string) => normalize(path) === normalize(base) || normalize(path).startsWith(`${normalize(base)}/`);
-  const isHome = normalize(root) === normalize(home);
-  if (!options.allowProtected && (root === dirname(root) || isHome || protectedDirectories(paths, options.tempDir ?? tmpdir()).some((p) => within(root, p)))) return { onboarded: false, reason: 'protected' };
   const rootPath = await normalizeCanonicalPath(root);
+  const homePath = await normalizeCanonicalPath(home);
+  const isHome = normalize(root) === normalize(home) || normalize(rootPath) === normalize(homePath);
+  const protectedDirs = await Promise.all(protectedDirectories(paths, options.tempDir ?? tmpdir()).map(async (p) => [p, await normalizeCanonicalPath(p)] as const));
+  if (!options.allowProtected && (root === dirname(root) || isHome || protectedDirs.some(([raw, canonical]) => within(root, raw) || within(rootPath, raw) || within(rootPath, canonical)))) return { onboarded: false, reason: 'protected' };
   const stateDir = options.stateDir ?? paths.state;
   const db = openDatabase(stateDir, { busyTimeoutMs: options.busyTimeoutMs ?? CLI_BUSY_TIMEOUT_MS });
   try {

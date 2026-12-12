@@ -1,4 +1,4 @@
-import { existsSync } from 'node:fs';
+import { existsSync, realpathSync } from 'node:fs';
 import { appendFile, mkdir, readFile, rename, stat, writeFile } from 'node:fs/promises';
 import { spawn } from 'node:child_process';
 import { createHash } from 'node:crypto';
@@ -58,6 +58,14 @@ const realGitState: GitState = (() => {
   return async (root, kind) => { const state = await load(root); return kind === 'head' ? state?.head ?? null : state?.status ?? null; };
 })();
 const samePath = (a: string, b: string) => resolve(a).replace(/\\/g, '/').toLowerCase() === resolve(b).replace(/\\/g, '/').toLowerCase();
+const canonicalPath = (path: string): string => {
+  const resolved = resolve(path);
+  try {
+    return (realpathSync as typeof realpathSync & { native?: (path: string) => string }).native?.(resolved) ?? realpathSync(resolved);
+  } catch {
+    return resolved;
+  }
+};
 
 // Starts the memoised git call now so it runs while the caller opens the database and checks onboarding.
 export function prefetchGitState(cwd: string, stateDir?: string): void {
@@ -71,8 +79,12 @@ export function hookDatabase(stateDir: string): Database.Database {
   catch (error) { db.close(); throw error; }
 }
 export function repoFor(db: Database.Database, cwd: string) {
+  const canonical = canonicalPath(cwd);
   return db.prepare('SELECT id, root_path AS rootPath, display_name AS name FROM repositories').all()
-    .find((repo) => samePath((repo as { rootPath: string }).rootPath, cwd)) as { id: string; rootPath: string; name: string } | undefined;
+    .find((repo) => {
+      const rootPath = (repo as { rootPath: string }).rootPath;
+      return samePath(rootPath, cwd) || samePath(rootPath, canonical);
+    }) as { id: string; rootPath: string; name: string } | undefined;
 }
 function latestTask(db: Database.Database, repoId: string) {
   return db.prepare("SELECT id, title FROM tasks WHERE repo_id = ? AND status = 'active' ORDER BY updated_at DESC LIMIT 1").get(repoId) as { id: string; title: string } | undefined;
