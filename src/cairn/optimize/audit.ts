@@ -32,7 +32,7 @@ export interface AuditBounds {
 export interface UsageModelTotals { sessions: number; inputTokens: number; outputTokens: number; cacheReadTokens: number; cacheCreationTokens: number; reasoningTokens?: number }
 interface UsageRecord { id: string; usage: UsageTotals; usageByModel?: Record<string, UsageTotals> }
 
-export interface ReadRow { project: string; session: string; path: string; reads: number; identicalRepeats: number; versions: number; readChars?: number; firstTimestamp?: string; lastTimestamp?: string }
+export interface ReadRow { project: string; session: string; path: string; reads: number; identicalRepeats: number; versions: number; rangedReads?: number; readChars?: number; firstTimestamp?: string; lastTimestamp?: string }
 
 export interface SearchRow { project: string; session: string; tool: string; pattern: string; searchPath: string; calls: number; glob?: string; type?: string; include?: string }
 
@@ -45,6 +45,8 @@ export interface AuditReport {
     sessionsWithProviderUsage: number;
     sessionsWithoutProviderUsage: number;
     estimatedTokensWithoutUsage: number;
+    // Provider-reported token totals across the audited sessions. Never cost, never quota.
+    totals: UsageTotals;
     byModel: Record<string, UsageModelTotals>;
     notes: string[];
   };
@@ -90,6 +92,8 @@ interface NormalizedSession {
   largeOutputs: LargeOutputObservation[];
   largeOutputCount: number;
   largeOutputChars: number;
+  nativeSearchCalls?: number;
+  imageResults?: number;
   messages?: number;
   parts?: number;
   malformedRows?: number;
@@ -192,14 +196,14 @@ function buildReport(input: BuildInput): AuditReport {
       sessionsWithoutProviderUsage++;
       estimatedTokensWithoutUsage += estimate(summary.toolResultChars);
     }
-    if (!summary.usage) for (const [model, usage] of Object.entries(summary.usageByModel)) addModelUsage(modelTotals, model, usage);
     const tally = projectTally(summary.project);
     tally.sessions++;
     // Per-session rows, keyed so sessions stay isolated (cross-session reuse is not serviceable).
     for (const read of summary.reads) {
       const key = `${summary.project}|${summary.sessionId}|${identityKey(read.path)}`;
-      const row = reads.get(key) ?? { project: summary.project, session: summary.sessionId, path: read.path, reads: 0, identicalRepeats: 0, versions: 0, readChars: 0, firstTimestamp: read.firstTimestamp, lastTimestamp: read.lastTimestamp };
+      const row = reads.get(key) ?? { project: summary.project, session: summary.sessionId, path: read.path, reads: 0, identicalRepeats: 0, versions: 0, rangedReads: 0, readChars: 0, firstTimestamp: read.firstTimestamp, lastTimestamp: read.lastTimestamp };
       row.reads += read.reads;
+      row.rangedReads = (row.rangedReads ?? 0) + (read.rangedReads ?? 0);
       row.identicalRepeats += read.identicalRepeats;
       row.versions += read.versions;
       row.readChars = (row.readChars ?? 0) + (read.readChars ?? 0);
@@ -238,6 +242,7 @@ function buildReport(input: BuildInput): AuditReport {
       sessionsWithProviderUsage,
       sessionsWithoutProviderUsage,
       estimatedTokensWithoutUsage,
+      totals: { ...aggregated.usage },
       byModel: Object.fromEntries([...modelTotals.entries()].sort()),
       notes: [
         input.usageNote,
@@ -307,8 +312,12 @@ async function runClaudeAudit(options: AuditOptions, maxSessions: number, starte
     'Token estimates use the project estimator (chars/4 x 1.1), not a model tokenizer.',
     'Reports contain file paths, search patterns, sizes and truncated content fingerprints - never file or output content. Redaction of incidental secrets in those text fields is best-effort and not a guarantee.',
     'Reads and searches are counted within one session only, so cross-session reuse is never claimed.',
+    'Versions: a full read is a new version when its content differs. Ranged reads (offset/limit) are reported separately and count as one version of a file until an edit to that file starts another.',
+    'Shell searches (rg, grep, find, findstr, Select-String) run through Bash or PowerShell are counted as searches by their first word; the pattern is the first operand or the -e/-name value, best-effort and redacted. Pipe filters and git grep are not counted.',
     'Reinstate nothing: this audit does not deduplicate, compact or rewrite anything and installs no hooks.',
   ];
+  const imageResults = sessions.reduce((total, session) => total + (session.imageResults ?? 0), 0);
+  if (imageResults > 0) limitations.push(`${imageResults} image tool result(s) were measured by their encoded size; image content is never stored.`);
   if (options.recent) limitations.push('Recent-first selection uses transcript file modification time as an estimate, not a host session timestamp; ties use file path order.');
   if (readFailures.length > 0) limitations.push(`${readFailures.length} session file(s) could not be read and are excluded as unknown: ${readFailures.map((entry) => `${entry.session} (${entry.reason})`).join('; ')}`);
   if (bounds.malformedLines > 0) limitations.push(`${bounds.malformedLines} transcript line(s) were unparseable and skipped; this commonly includes lines being written while the file was read.`);

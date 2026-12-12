@@ -78,6 +78,7 @@ function summaryText(report: Awaited<ReturnType<typeof runAudit>>): string {
     `Cairn Optimize audit — ${report.host} — read-only; provenance and limits listed below.`,
     `Scanned ${b.sessionsScanned} session(s) across ${b.projectsScanned} of ${b.projectsPresent} project directorie(s)${b.sessionsSkipped ? `, ${b.sessionsSkipped} skipped or beyond cap` : ''}${b.malformedLines ? `; ${b.malformedLines} malformed line(s) skipped` : ''}.`,
     `Provider-reported usage covers ${report.usage.sessionsWithProviderUsage} session(s)${report.usage.sessionsWithoutProviderUsage ? `; ${report.usage.sessionsWithoutProviderUsage} had none and are estimates only` : ''}.${report.usage.notes[0] ? '' : ''}`,
+    `Provider-reported totals (tokens as the host recorded them; never cost or quota): input ${report.usage.totals.inputTokens}, output ${report.usage.totals.outputTokens}, cache read ${report.usage.totals.cacheReadTokens}, cache creation ${report.usage.totals.cacheCreationTokens}${report.usage.totals.reasoningTokens === undefined ? '' : `, reasoning ${report.usage.totals.reasoningTokens}`}.`,
   ];
   if (report.scope.sessionId) lines.push(`Session ${report.scope.sessionId} selected explicitly; liveness is unknown.`);
   const big = report.opportunities.largeToolOutputs;
@@ -89,7 +90,8 @@ function summaryText(report: Awaited<ReturnType<typeof runAudit>>): string {
       // so each row names its own saving instead of leaving the math to the reader.
       const repeatChars = Math.round((row.readChars ?? 0) * (row.reads > 0 ? row.identicalRepeats / row.reads : 0));
       const estTokens = Math.round(repeatChars / 4 * 1.1);
-      lines.push(`  ${row.project} :: ${row.path} — ${row.reads} reads, ${row.identicalRepeats} seeing unchanged content (fingerprinted)${estTokens ? `, ~${estTokens} est. tokens avoidable (estimate)` : ''}`);
+      const ranged = row.rangedReads ? ` (${row.rangedReads} ranged)` : '';
+      lines.push(`  ${row.project} :: ${row.path} — ${row.reads} reads${ranged}, ${row.versions} version(s), ${row.identicalRepeats} seeing unchanged content (fingerprinted)${estTokens ? `, ~${estTokens} est. tokens avoidable (estimate)` : ''}`);
     }
   }
   if (report.opportunities.repeatedSearches.length) {
