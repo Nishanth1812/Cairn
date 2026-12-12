@@ -43,9 +43,21 @@ function endLine(lines: string[], start: number, language: string): number {
   return start;
 }
 
-export function detectLanguage(path: string): string | undefined {
+/** One language table for the walker, the symbol rules and reference queries. Module variants (.mjs, .cts) read as JS/TS. */
+const LANGUAGE_BY_EXTENSION: Record<string, string> = {
+  ts: 'typescript', tsx: 'typescript', mts: 'typescript', cts: 'typescript',
+  js: 'javascript', jsx: 'javascript', mjs: 'javascript', cjs: 'javascript',
+  py: 'python', go: 'go', rs: 'rust', java: 'java', c: 'c', h: 'c', cc: 'cpp', cpp: 'cpp', hpp: 'cpp', cs: 'csharp',
+  json: 'json', md: 'markdown', sql: 'sql',
+};
+
+export function languageOf(path: string): string | undefined {
   const extension = path.split('.').at(-1)?.toLowerCase();
-  return extension && ({ ts: 'typescript', tsx: 'typescript', js: 'javascript', jsx: 'javascript', py: 'python', go: 'go', rs: 'rust', java: 'java', c: 'c', h: 'c', cc: 'cpp', cpp: 'cpp', hpp: 'cpp' } as Record<string, string>)[extension];
+  return extension && Object.hasOwn(LANGUAGE_BY_EXTENSION, extension) ? LANGUAGE_BY_EXTENSION[extension] : undefined;
+}
+
+export function detectLanguage(path: string): string | undefined {
+  return languageOf(path);
 }
 
 export function extractSymbols(source: string, pathOrLanguage: string): CodeSymbol[] {
