@@ -43,9 +43,21 @@ function hookStatus(command: string | undefined): 'missing' | 'installed' | 'sta
   return executable && commandOnPath(executable) ? 'installed' : 'stale';
 }
 
+// Events that carry a Cairn Context hook, by event name.
+function weftHookEvents(settings: Record<string, unknown> | undefined): string[] {
+  const hooks = settings?.hooks;
+  if (!hooks || typeof hooks !== 'object') return [];
+  return Object.entries(hooks as Record<string, unknown>).filter(([, entries]) => Array.isArray(entries) && entries.some((entry) => {
+    const nested = entry && typeof entry === 'object' ? (entry as { hooks?: unknown }).hooks : undefined;
+    return Array.isArray(nested) && nested.some((hook) => typeof (hook as { command?: unknown })?.command === 'string' && ((hook as { command: string }).command).includes('# weft-'));
+  })).map(([event]) => event);
+}
+
 export async function checkIntegrations(home: string): Promise<IntegrationCheck[]> {
   const claude = await jsonFile(join(home, '.claude', 'settings.json'));
-  const hookFix = 'cairn context setup --harness claude-code';
+  // setup removes Claude hooks unless --hooks is passed, and PreToolUse hints only survive with --tool-hints: the fix must keep what is installed.
+  const toolHints = weftHookEvents(claude).includes('PreToolUse');
+  const hookFix = `cairn context setup --harness claude-code --hooks${toolHints ? ' --tool-hints' : ''}`;
   const requiredHooks = ['SessionStart', 'UserPromptSubmit', 'Stop', 'PreCompact'];
   const hookSettings = claude?.hooks && typeof claude.hooks === 'object' ? claude.hooks as Record<string, unknown> : {};
   const hasRequiredHooks = requiredHooks.every((event) => Array.isArray(hookSettings[event]) && (hookSettings[event] as Array<{ hooks?: unknown }>).some((entry) => Array.isArray(entry.hooks) && (entry.hooks as Array<{ command?: unknown }>).some((hook) => typeof hook.command === 'string' && hook.command.includes('# weft-hook'))));
@@ -61,7 +73,11 @@ export async function checkIntegrations(home: string): Promise<IntegrationCheck[
     status: result.matches ? 'installed' : 'missing',
     ...(!result.matches ? { fix: `cairn context setup --harness ${['claude-code', 'codex', 'opencode'][index]!}` } : {}),
   }));
-  const hooks: IntegrationCheck = { id: 'claude-code hooks', status: claudeHookStatus, ...(claudeHookStatus !== 'installed' ? { detail: claudeHookStatus === 'stale' ? 'stale command path' : undefined, fix: hookFix } : {}) };
+  // Hooks are opt-in: no hooks is a normal, healthy install. The status stays `installed`; the detail says what the opt-in adds.
+  const hooks: IntegrationCheck = !configuredHook
+    ? { id: 'claude-code hooks', status: 'installed', detail: 'hooks not installed (opt-in: add --hooks)' }
+    : claudeHookStatus === 'installed' ? { id: 'claude-code hooks', status: 'installed' }
+      : { id: 'claude-code hooks', status: claudeHookStatus, detail: claudeHookStatus === 'stale' ? 'stale command path' : 'hooks partially installed; required hooks are missing', fix: hookFix };
   // An output-compression hook (caveman) can replace function bodies in Read and git diff output with "body elided", which defeats a search that points at that code. Agents reported it four times.
   const compression: IntegrationCheck[] = JSON.stringify(claude?.hooks ?? {}).toLowerCase().includes('caveman')
     ? [{ id: 'output compression', status: 'conflict', detail: 'a caveman hook can replace code with "body elided" in Read and git diff output', fix: 'exclude source files from its compression, or recover text with caveman_retrieve' }]
