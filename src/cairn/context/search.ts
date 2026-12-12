@@ -33,13 +33,18 @@ export function searchChunks(db: Database.Database, repoId: string, query: strin
   }>;
   const ranked = rows.map(({ rank, symbolNames, ...row }) => ({ ...row, rank, symbols: symbolNames ? symbolNames.split(String.fromCharCode(31)) : [] }));
   // Exact symbol names are looked up directly: a definition must be a candidate even when plain text matching ranks it below the limit.
+  // Matched case-insensitively (the ranker lowercases words too), and a lookup typed with the declared case lists first.
   const names = [...new Set(terms)].slice(0, 12);
+  const placeholders = names.map(() => '?').join(',');
   const defined = db.prepare(`
     SELECT f.path AS path, c.start_line AS startLine, c.end_line AS endLine, c.safe_text AS safeText, s.name AS name
     FROM symbols s JOIN files f ON f.id = s.file_id JOIN chunks c ON c.file_id = f.id AND s.start_line BETWEEN c.start_line AND c.end_line
-    WHERE f.repo_id = ? AND f.generation_id = ? AND s.name IN (${names.map(() => '?').join(',')})
+    WHERE f.repo_id = ? AND f.generation_id = ? AND s.name COLLATE NOCASE IN (${placeholders})
+    ORDER BY CASE WHEN s.name IN (${placeholders}) THEN 0 ELSE 1 END,
+      CASE s.kind WHEN 'function' THEN 0 WHEN 'class' THEN 1 WHEN 'interface' THEN 2 WHEN 'type' THEN 3 WHEN 'method' THEN 4 ELSE 5 END,
+      f.path, s.start_line
     LIMIT 20
-  `).all(repoId, state.active_generation, ...names) as Array<{ path: string; startLine: number; endLine: number; safeText: string; name: string }>;
+  `).all(repoId, state.active_generation, ...names, ...names) as Array<{ path: string; startLine: number; endLine: number; safeText: string; name: string }>;
   const byKey = new Map(ranked.map((row) => [`${row.path}:${row.startLine}`, row as typeof row & { defines?: string[] }]));
   for (const hit of defined) {
     const key = `${hit.path}:${hit.startLine}`;
