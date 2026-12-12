@@ -1,3 +1,5 @@
+> Historical plan: paths used the former waymark/ layout; current code lives in src/cairn/.
+
 # Cairn Recall Detailed Plan
 
 **Decision:** Extend existing task checkpoints into an explicit cross-assistant handoff. Do not build an autonomous memory service first. Follow the [shared roadmap](2026-11-05-cairn-roadmap.md).

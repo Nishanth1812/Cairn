@@ -1,3 +1,5 @@
+> Historical plan: paths used the former waymark/ layout; current code lives in src/cairn/.
+
 # Cairn Meter Detailed Plan
 
 **Decision:** Provide measurement through the Optimize experience; do not build a separate dashboard by default. Evaluate an existing local meter before implementing readers. Follow the [shared roadmap](2026-11-05-cairn-roadmap.md).

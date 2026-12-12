@@ -1,3 +1,5 @@
+> Historical plan: paths used the former waymark/ layout; current code lives in src/cairn/.
+
 # Cairn Verify Detailed Plan
 
 **Decision:** Build a focused report of changes, observed checks, and remaining uncertainty. Reuse existing project runners and task checkpoints. Follow the [shared roadmap](2026-11-05-cairn-roadmap.md) and [Run plan](2026-11-05-cairn-run-detailed.md).

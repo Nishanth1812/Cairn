@@ -1,3 +1,5 @@
+> Historical plan: paths used the former waymark/ layout; current code lives in src/cairn/.
+
 # Cairn Run Detailed Plan
 
 **Decision:** Do not build a standalone task runner now. Use commands and runners already owned by each project; Verify can report and explicitly invoke them. Follow the [shared roadmap](2026-11-05-cairn-roadmap.md) and [Verify plan](2026-11-05-cairn-verify-detailed.md).
