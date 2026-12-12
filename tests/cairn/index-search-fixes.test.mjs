@@ -152,3 +152,147 @@ test('a file that cannot be read right now keeps its searchable row until it can
     fx.cleanup();
   }
 });
+
+test('wrapped signatures, enums, constants, C# and .mjs/.cjs/.mts/.cts register symbols and references', () => {
+  const fx = fixture('symbols-langs');
+  try {
+    mkdirSync(join(fx.repo, 'src'));
+    writeFileSync(join(fx.repo, 'src', 'defs.ts'), [
+      'export enum ZzColorKind { Red, Blue }',
+      'export function zzWrappedOwner(',
+      '  firstArg: string,',
+      '  secondArg: number,',
+      '): number {',
+      '  return zzCalleeTarget(secondArg);',
+      '}',
+      'export function zzCalleeTarget(n: number): number { return n + 1; }',
+    ].join('\n'));
+    writeFileSync(join(fx.repo, 'src', 'mod.mjs'), 'import { zzCalleeTarget } from "./defs.ts";\nexport function runMjs() { return zzCalleeTarget(1); }\n');
+    writeFileSync(join(fx.repo, 'src', 'lib.rs'), 'pub const ZZ_RUST_LIMIT: usize = 42;\npub static ZZ_RUST_FLAG: bool = true;\n');
+    writeFileSync(join(fx.repo, 'src', 'defs.h'), '#define ZZ_C_LIMIT 99\n#define ZZ_C_MACRO(x) ((x) + 1)\n');
+    writeFileSync(join(fx.repo, 'src', 'config.py'), 'ZZ_PY_CONSTANT = 123\ndef zz_py_fn():\n  return ZZ_PY_CONSTANT\n');
+    writeFileSync(join(fx.repo, 'src', 'Service.cs'), 'public class ZzCsharpService {\n  public int Run() { return Helper(); }\n  public int Helper() { return 1; }\n}\n');
+
+    const kinds = (kind) => JSON.parse(fx.run(['search', '--kind', kind, '*', '--json'])).data.map((s) => s.name);
+    assert.ok(kinds('type').includes('ZzColorKind'), 'TS enum should index as type');
+    assert.ok(kinds('variable').includes('ZZ_RUST_LIMIT') && kinds('variable').includes('ZZ_RUST_FLAG'), 'Rust const/static should index');
+    assert.ok(kinds('variable').includes('ZZ_C_LIMIT') && kinds('function').includes('ZZ_C_MACRO'), 'C #define should index');
+    assert.ok(kinds('variable').includes('ZZ_PY_CONSTANT'), 'Python module variable should index');
+    assert.ok(kinds('class').includes('ZzCsharpService') && kinds('method').includes('Run'), 'C# class and method should index');
+
+    const wrapped = JSON.parse(fx.run(['search', '--kind', 'function', 'zzWrappedOwner', '--json'])).data[0];
+    assert.equal(wrapped.startLine, 2);
+    assert.equal(wrapped.endLine, 7, 'wrapped multiline signature must span through its closing brace');
+
+    const refs = JSON.parse(fx.run(['search', '--refs', 'zzCalleeTarget', '--json'])).data;
+    assert.ok(refs.some((r) => r.path === 'src/defs.ts' && r.groupName === 'zzWrappedOwner' && r.referenceKind === 'call'), 'call inside wrapped signature must attribute to owner');
+    assert.ok(refs.some((r) => r.path === 'src/mod.mjs' && r.referenceKind === 'call'), '.mjs caller must appear in --refs');
+
+    const csRefs = JSON.parse(fx.run(['search', '--refs', 'Helper', '--json'])).data;
+    assert.ok(csRefs.some((r) => r.path === 'src/Service.cs' && r.groupName === 'Run'), 'C# references must appear in --refs');
+  } finally { fx.cleanup(); }
+});
+
+test('template interpolation, multi-line imports, Python imports, CJS require and namespace re-exports register references', () => {
+  const fx = fixture('ref-sites');
+  try {
+    mkdirSync(join(fx.repo, 'src'));
+    writeFileSync(join(fx.repo, 'src', 'target.ts'), 'export function zzRefTarget() { return 1; }\n');
+    writeFileSync(join(fx.repo, 'src', 'multi.ts'), [
+      'import {',
+      '  zzRefTarget,',
+      '} from "./target";',
+      'export function render() {',
+      '  return `value=${zzRefTarget()}`;',
+      '}',
+    ].join('\n'));
+    writeFileSync(join(fx.repo, 'src', 'cjs.js'), 'const { zzRefTarget } = require("./target");\nmodule.exports = zzRefTarget;\n');
+    writeFileSync(join(fx.repo, 'src', 'barrel.ts'), 'export * as targetNs from "./target";\n');
+    writeFileSync(join(fx.repo, 'src', 'py_mod.py'), 'def zz_py_target():\n  return 1\n');
+    writeFileSync(join(fx.repo, 'src', 'py_use.py'), 'from py_mod import zz_py_target\n');
+
+    const refs = JSON.parse(fx.run(['search', '--refs', 'zzRefTarget', '--json'])).data;
+    assert.ok(refs.some((r) => r.path === 'src/multi.ts' && r.line === 2 && r.referenceKind === 'import'), 'multi-line import specifier must classify as import');
+    assert.ok(refs.some((r) => r.path === 'src/multi.ts' && r.line === 5 && r.referenceKind === 'call'), 'template ${...} call must be detected');
+    assert.ok(refs.some((r) => r.path === 'src/cjs.js' && r.line === 1 && r.referenceKind === 'import'), 'CommonJS require destructuring must classify as import');
+    assert.ok(refs.some((r) => r.path === 'src/barrel.ts' && r.referenceKind === 're-export'), 'export * as ns must classify as re-export');
+
+    const pyRefs = JSON.parse(fx.run(['search', '--refs', 'zz_py_target', '--json'])).data;
+    assert.ok(pyRefs.some((r) => r.path === 'src/py_use.py' && r.referenceKind === 'import'), 'Python from ... import must classify as import');
+  } finally { fx.cleanup(); }
+});
+
+test('reference edges rank nearby targets ahead of earlier alphabetical files', () => {
+  const fx = fixture('edge-locality');
+  try {
+    for (const dir of ['a_far1', 'a_far2', 'a_far3', 'a_far4', 'a_far5', 'a_far6', 'z_local']) {
+      mkdirSync(join(fx.repo, 'src', dir), { recursive: true });
+      writeFileSync(join(fx.repo, 'src', dir, 'shared.ts'), `export function zzSharedLocal() { return "${dir}"; }\n`);
+    }
+    writeFileSync(join(fx.repo, 'src', 'z_local', 'caller.ts'), 'export function zzLocalCaller() { return zzSharedLocal(); }\n');
+    assert.ok(fx.search('zzLocalCaller').includes('src/z_local/caller.ts'));
+
+    const db = new Database(stateDbPath(fx.home), { readonly: true, fileMustExist: true });
+    try {
+      const targetPaths = db.prepare(`
+        SELECT tf.path AS path
+        FROM edges e
+        JOIN symbols ss ON ss.id = e.source_symbol_id
+        JOIN symbols ts ON ts.id = e.target_symbol_id
+        JOIN files tf ON tf.id = ts.file_id
+        WHERE ss.name = 'zzLocalCaller' AND ts.name = 'zzSharedLocal'
+      `).all().map((r) => r.path);
+      assert.ok(targetPaths.includes('src/z_local/shared.ts'), `expected same-directory target in top 5 edges, got ${JSON.stringify(targetPaths)}`);
+    } finally { db.close(); }
+  } finally { fx.cleanup(); }
+});
+
+test('exact search handles non-ASCII case folding and lookup bounds regex scan duration', async () => {
+  const fx = fixture('unicode-timeout');
+  try {
+    mkdirSync(join(fx.repo, 'src'));
+    writeFileSync(join(fx.repo, 'src', 'menu.ts'), 'export const drink = "CAFÉ";\n');
+    const exact = JSON.parse(fx.run(['search', 'café', '--exact', '--json'])).data;
+    assert.equal(exact.length, 1);
+    assert.equal(exact[0].path, 'src/menu.ts');
+
+    const { compileOptimizeModules, importBuilt } = await import('./optimize-helpers.mjs');
+    const buildDir = compileOptimizeModules(['src/cairn/context/lookup.ts']);
+    try {
+      const { exactMatches } = await importBuilt(buildDir, 'lookup.js');
+      writeFileSync(join(fx.repo, 'src', 'many.ts'), Array.from({ length: 120 }, (_, i) => `export const row${i} = ${i};`).join('\n'));
+      assert.deepEqual(fx.search('row99'), ['src/many.ts']);
+      const db = new Database(stateDbPath(fx.home), { readonly: true, fileMustExist: true });
+      try {
+        const repoId = db.prepare('SELECT id FROM repositories').get().id;
+        assert.throws(() => exactMatches(db, repoId, 'row\\d+', true, -1), /timed out/i);
+      } finally { db.close(); }
+    } finally { rmSync(buildDir, { recursive: true, force: true }); }
+  } finally { fx.cleanup(); }
+});
+
+test('retrieval benchmark baseline strips stopwords and requires significant terms', async () => {
+  const fx = fixture('bench-baseline');
+  try {
+    mkdirSync(join(fx.repo, 'src'));
+    writeFileSync(join(fx.repo, 'src', 'auth.ts'), 'export function validateSessionToken() { return true; }\n');
+    writeFileSync(join(fx.repo, 'src', 'noise.ts'), '// the and for where is this file located\nexport const unrelated = 1;\n');
+    assert.ok(fx.search('validateSessionToken').includes('src/auth.ts'));
+    const { compileOptimizeModules, importBuilt } = await import('./optimize-helpers.mjs');
+    const buildDir = compileOptimizeModules(['src/cairn/bench/retrieval.ts']);
+    try {
+      const { runRetrievalBenchmark } = await importBuilt(buildDir, 'bench/retrieval.js');
+      const db = new Database(stateDbPath(fx.home), { readonly: true, fileMustExist: true });
+      try {
+        const repoId = db.prepare('SELECT id FROM repositories').get().id;
+        const outDir = join(fx.home, 'bench-out');
+        const report = await runRetrievalBenchmark(db, repoId, fx.repo, [
+          { query: 'where is validateSessionToken', expectedTop3: ['src/auth.ts'], split: 'heldout' },
+        ], outDir);
+        assert.equal(report.heldout.queryCount, 1);
+        assert.equal(report.tuning.queryCount, 0);
+        assert.deepEqual(report.rows[0].baselineFiles, ['src/auth.ts'], 'noise.ts matching only stopwords must not enter the baseline');
+      } finally { db.close(); }
+    } finally { rmSync(buildDir, { recursive: true, force: true }); }
+  } finally { fx.cleanup(); }
+});

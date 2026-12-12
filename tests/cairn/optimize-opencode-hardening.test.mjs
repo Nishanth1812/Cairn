@@ -213,8 +213,8 @@ test('a snapshot-backed read removes orphaned snapshots older than an hour and l
   process.env.TMP = scratch;
   let writer;
   try {
-    const staleDir = join(scratch, 'cairn-opencode-snap-stale-orphan');
-    const freshDir = join(scratch, 'cairn-opencode-snap-fresh-live');
+    const staleDir = join(scratch, 'cairn-sqlite-snap-stale-orphan');
+    const freshDir = join(scratch, 'cairn-sqlite-snap-fresh-live');
     const unrelatedDir = join(scratch, 'not-ours-old');
     for (const dir of [staleDir, freshDir, unrelatedDir]) mkdirSync(dir);
     const twoHoursAgo = new Date(Date.now() - 2 * 60 * 60 * 1000);
@@ -230,7 +230,7 @@ test('a snapshot-backed read removes orphaned snapshots older than an hour and l
     assert.equal(existsSync(staleDir), false, 'an orphaned snapshot older than one hour must be removed');
     assert.equal(existsSync(freshDir), true, 'a recent snapshot directory is left alone');
     assert.equal(existsSync(unrelatedDir), true, 'directories without the snapshot prefix are never touched');
-    const leftovers = readdirSync(scratch).filter((name) => name.startsWith('cairn-opencode-snap-') && name !== 'cairn-opencode-snap-fresh-live');
+    const leftovers = readdirSync(scratch).filter((name) => name.startsWith('cairn-sqlite-snap-') && name !== 'cairn-sqlite-snap-fresh-live');
     assert.deepEqual(leftovers, [], 'the reader removes its own snapshot once the read finishes');
   } finally {
     writer?.close();
