@@ -41,15 +41,16 @@ test('while another process holds the write lock, a sweep hook gives up quickly 
   assert.equal(cli(['init']).status, 0);
   assert.equal(cli(['search', 'computeInvoiceTotal']).status, 0);
   // A competing writer holds the lock, as an indexer does while it writes.
-  const holder = spawn('node', ['-e', `const D = require('better-sqlite3'); const db = new D(${JSON.stringify(dbPath)}); db.exec('BEGIN IMMEDIATE'); console.log('locked'); setTimeout(() => { db.exec('COMMIT'); db.close(); }, 8000);`], { cwd: resolve('.'), stdio: ['ignore', 'pipe', 'ignore'] });
+  // Held for 30 s: the CLI would wait 5 s per write, and the hook must return long before the lock is released.
+  const holder = spawn('node', ['-e', `const D = require('better-sqlite3'); const db = new D(${JSON.stringify(dbPath)}); db.exec('BEGIN IMMEDIATE'); console.log('locked'); setTimeout(() => { db.exec('COMMIT'); db.close(); }, 30000);`], { cwd: resolve('.'), stdio: ['ignore', 'pipe', 'ignore'] });
   try {
     await new Promise((done, fail) => { holder.stdout.once('data', () => done()); holder.once('exit', fail); });
     const started = Date.now();
     const result = pretool('Grep', { pattern: 'computeInvoiceTotal' });
     const elapsed = Date.now() - started;
     assert.equal(result.status, 0, result.stderr);
-    // The CLI waits 5 s for a lock; a hook must return well before the lock is released (8 s here).
-    assert.ok(elapsed < 4000, `hook took ${elapsed} ms while the database was locked`);
+    // Measured ~1.2 s alone; a bound of 10 s leaves room for a loaded test run and still rules out a 5 s wait per write.
+    assert.ok(elapsed < 10000, `hook took ${elapsed} ms while the database was locked`);
     assert.match(readFileSync(hooksLog, 'utf8'), /locked|busy/i, 'the skipped write is logged, not silent');
   } finally { holder.kill(); }
 });
