@@ -41,16 +41,18 @@ export function lookupSignals(db: Database.Database, since?: string) {
   return { empty, fallbacks: fallbackSignals(db, from) };
 }
 
-// Session keys are "<session>-" for lookups and "<session>-<agent>" for hook sweeps, so a sweep belongs to either
-// its exact key or the parent "<session>-" key. Looking up those 1-2 exact keys uses idx_tool_calls_session.
-function sessionRootKey(session: string): string {
-  const sep = session.lastIndexOf('-');
-  return sep >= 0 ? session.slice(0, sep + 1) : session;
+// Session keys are "<session>-" for lookups and "<session>-<agent>" for hook sweeps (where either id may contain "-").
+// Checking the exact key and every "-"-terminated prefix hits idx_tool_calls_session with only a handful of keys.
+function sessionPrefixKeys(session: string): string[] {
+  const keys = [session];
+  for (let i = 0; i < session.length; i++) {
+    if (session[i] === '-' && i + 1 < session.length) keys.push(session.slice(0, i + 1));
+  }
+  return keys;
 }
 
 function latestLookupFor(db: Database.Database, sweepSession: string, beforeId: number): { query: string | null; repoName: string | null; observedAt: string } | undefined {
-  const rootKey = sessionRootKey(sweepSession);
-  const keys = rootKey === sweepSession ? [sweepSession] : [sweepSession, rootKey];
+  const keys = sessionPrefixKeys(sweepSession);
   return db.prepare(`SELECT t.query AS query, r.display_name AS repoName, t.observed_at AS observedAt FROM tool_calls t LEFT JOIN repositories r ON r.id = t.repo_id
     WHERE t.tool IN ('search','context') AND t.session IN (${keys.map(() => '?').join(',')}) AND t.id < ? ORDER BY t.id DESC LIMIT 1`)
     .get(...keys, beforeId) as { query: string | null; repoName: string | null; observedAt: string } | undefined;
@@ -109,13 +111,13 @@ function followThrough(db: Database.Database, since: string | null): number | nu
     openBySession.delete(key);
   };
   for (const row of rows) {
-    const key = sessionRootKey(row.session);
     const paths = row.paths ? JSON.parse(row.paths) as string[] : [];
     if (row.tool === 'search' || row.tool === 'context') {
-      close(key);
-      if (paths.length) openBySession.set(key, { open: new Set(paths), hit: false });
+      close(row.session);
+      if (paths.length) openBySession.set(row.session, { open: new Set(paths), hit: false });
     } else {
-      const state = openBySession.get(key);
+      const state = openBySession.get(row.session)
+        ?? [...openBySession.entries()].find(([key]) => key.endsWith('-') && row.session.startsWith(key))?.[1];
       if (state?.open && paths.some((path) => state.open!.has(path))) state.hit = true;
     }
   }
