@@ -1,16 +1,31 @@
 import type Database from 'better-sqlite3';
 import { spawn } from 'node:child_process';
-import { createHash, randomUUID } from 'node:crypto';
+import { randomUUID } from 'node:crypto';
 import { existsSync, readFileSync, rmSync, writeFileSync } from 'node:fs';
 import { stat } from 'node:fs/promises';
 import { basename, dirname, join, resolve } from 'node:path';
 import { getHeadCommit } from '../core/gitstate/gitRunner.js';
-import { applyIndexChanges, INDEX_SCHEMA_VERSION, indexRepository, indexRepositoryLocked, indexWaitBudgetMs, IndexingInProgress, withIndexLock } from './indexer.js';
-import { readCandidate } from './walker.js';
+import { applyIndexChanges, backgroundLockPath, clearDeadBackgroundLock, indexLockPath, INDEX_SCHEMA_VERSION, indexRepository, indexRepositoryLocked, indexWaitBudgetMs, IndexingInProgress, withIndexLock } from './indexer.js';
+import { MAX_CONCURRENT_READS, mapLimited, readCandidate } from './walker.js';
+import type { Stats } from 'node:fs';
 
 const PATCH_LIMIT = 200;
 const STAT_BATCH_SIZE = 128;
 export type Refresh = 'fresh' | 'patched' | 'reindexed' | 'none';
+
+/**
+ * Stat one indexed path. Only "no such file" means the row is gone; any other failure (EPERM, EBUSY, EACCES) says nothing
+ * about the file, so the row is kept and the next lookup tries again rather than dropping searchable content.
+ */
+async function statIndexed(path: string): Promise<Stats | 'gone' | 'unknown'> {
+  try {
+    const info = await stat(path);
+    return info.isDirectory() ? 'gone' : info;
+  } catch (error) {
+    const code = (error as NodeJS.ErrnoException).code;
+    return code === 'ENOENT' || code === 'ENOTDIR' ? 'gone' : 'unknown';
+  }
+}
 
 function alive(pid: number | undefined): boolean {
   if (!Number.isInteger(pid)) return false;
@@ -25,20 +40,16 @@ function gitHeadPath(root: string): string | undefined {
     return gitDir ? join(resolve(root, gitDir), 'HEAD') : undefined;
   } catch { return undefined; }
 }
-function backgroundLockPath(db: Database.Database, repoId: string): string {
-  return `${db.name}.${createHash('sha1').update(repoId).digest('hex')}.background.lock`;
-}
 
 function startBackgroundIndex(db: Database.Database, repoId: string): void {
   if (db.name === ':memory:' || !process.argv[1] || !existsSync(process.argv[1])) return;
-  const id = createHash('sha1').update(repoId).digest('hex');
-  const writerLock = `${db.name}.${id}.index.lock`;
+  const writerLock = indexLockPath(db.name, repoId);
   try {
     const lock = JSON.parse(readFileSync(writerLock, 'utf8')) as { pid?: number };
     if (alive(lock.pid)) return;
   } catch { /* No active indexer. */ }
 
-  const backgroundLock = backgroundLockPath(db, repoId);
+  const backgroundLock = backgroundLockPath(db.name, repoId);
   for (;;) {
     try { writeFileSync(backgroundLock, JSON.stringify({ pid: process.pid, at: Date.now() }), { flag: 'wx' }); break; }
     catch (error) {
@@ -62,11 +73,11 @@ function startBackgroundIndex(db: Database.Database, repoId: string): void {
 }
 
 async function waitForBackgroundExit(db: Database.Database, repoId: string, deadline: number): Promise<void> {
-  const lockPath = backgroundLockPath(db, repoId);
+  const lockPath = backgroundLockPath(db.name, repoId);
   while (Date.now() < deadline) {
     let pid: number | undefined;
     try { pid = (JSON.parse(readFileSync(lockPath, 'utf8')) as { pid?: number }).pid; } catch { return; }
-    if (!alive(pid)) return;
+    if (!alive(pid)) { await clearDeadBackgroundLock(db.name, repoId, (candidate) => alive(candidate)); return; }
     await new Promise(resolve => setTimeout(resolve, Math.min(50, deadline - Date.now())));
   }
   throw new IndexingInProgress('The background index is still finishing.');
@@ -125,13 +136,11 @@ async function refreshIndexLocked(db: Database.Database, repoId: string, root: s
   const rows = db.prepare('SELECT id, path, mtime_ms AS mtimeMs, size_bytes AS sizeBytes FROM files WHERE generation_id = ?').all(generation) as Array<{ id: number; path: string; mtimeMs: number; sizeBytes: number }>;
   const changed: Array<{ row: (typeof rows)[number]; info: { mtimeMs: number; size: number } }> = [];
   const gone: number[] = [];
-  for (let offset = 0; offset < rows.length; offset += STAT_BATCH_SIZE) {
-    await Promise.all(rows.slice(offset, offset + STAT_BATCH_SIZE).map(async (row) => {
-      const info = await stat(join(root, row.path)).catch(() => null);
-      if (!info) gone.push(row.id);
-      else if (Math.round(info.mtimeMs) !== row.mtimeMs || info.size !== row.sizeBytes) changed.push({ row, info });
-    }));
-  }
+  await mapLimited(rows, MAX_CONCURRENT_READS, async (row) => {
+    const info = await statIndexed(join(root, row.path));
+    if (info === 'gone') gone.push(row.id);
+    else if (info !== 'unknown' && (Math.round(info.mtimeMs) !== row.mtimeMs || info.size !== row.sizeBytes)) changed.push({ row, info });
+  });
 
   let structural = false;
   if (options.reindex) {
@@ -157,10 +166,19 @@ async function refreshIndexLocked(db: Database.Database, repoId: string, root: s
     return 'fresh';
   }
 
-  const parsed = await Promise.all(changed.map(async ({ row, info }) => ({ row, file: await readCandidate(join(root, row.path), row.path, info) })));
+  // A changed file that cannot be read right now keeps its old row; the next lookup sees it as changed again and retries.
+  const parsed = await mapLimited(changed, MAX_CONCURRENT_READS, async ({ row, info }) => {
+    try { return { row, file: await readCandidate(join(root, row.path), row.path, info) }; }
+    catch { return null; }
+  });
+  const readable = parsed.filter((entry): entry is { row: (typeof rows)[number]; file: Awaited<ReturnType<typeof readCandidate>> } => entry !== null);
+  if (!readable.length && !gone.length) {
+    if (head) db.prepare('UPDATE repo_index_state SET git_head = ? WHERE repo_id = ?').run(head, repoId);
+    return 'fresh';
+  }
   const now = new Date().toISOString();
   db.transaction(() => {
-    applyIndexChanges(db, repoId, generation, parsed.map(({ row, file }) => ({ path: row.path, file, oldId: row.id })), gone, now);
+    applyIndexChanges(db, repoId, generation, readable.map(({ row, file }) => ({ path: row.path, file, oldId: row.id })), gone, now);
     db.prepare('UPDATE index_generations SET fingerprint = ? WHERE id = ?').run(`patched:${randomUUID()}`, generation);
   }).immediate();
   if (head) db.prepare('UPDATE repo_index_state SET git_head = ? WHERE repo_id = ?').run(head, repoId);

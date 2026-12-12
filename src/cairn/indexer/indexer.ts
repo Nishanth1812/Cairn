@@ -1,6 +1,6 @@
 import type Database from 'better-sqlite3';
 import { randomUUID } from 'node:crypto';
-import { readFile, rm, stat } from 'node:fs/promises';
+import { link, readFile, rename, rm, stat, writeFile } from 'node:fs/promises';
 import { writeFileSync } from 'node:fs';
 import { createHash } from 'node:crypto';
 import { dirname } from 'node:path';
@@ -40,41 +40,100 @@ export async function indexRepository(
   return withIndexLock(db, repoId, () => indexRepositoryLocked(db, repoId, repoRoot, options));
 }
 
+/** A lock whose holder has not re-stamped it for this long is presumed dead (hung, or its pid was reused by another process). */
+const LOCK_STALE_MS = 15 * 60_000;
+/** How often a live holder re-stamps its lock. Stamps are skipped while the event loop is blocked by a synchronous write. */
+const LOCK_STAMP_MS = 30_000;
+
+export function indexLockPath(dbName: string, repoId: string): string {
+  return `${dbName}.${createHash('sha1').update(repoId).digest('hex')}.index.lock`;
+}
+export function backgroundLockPath(dbName: string, repoId: string): string {
+  return `${dbName}.${createHash('sha1').update(repoId).digest('hex')}.background.lock`;
+}
+
+interface LockRecord { pid?: number; at?: number; token?: string }
+
+async function readLock(path: string): Promise<LockRecord | undefined> {
+  try { return JSON.parse(await readFile(path, 'utf8')) as LockRecord; } catch { return undefined; }
+}
+
+/**
+ * Remove a lock only when `shouldRemove` approves the content it holds. The lock is first renamed to a private name, which
+ * only one remover can win, so a lock another process creates in the meantime is never deleted by mistake. A claimed lock
+ * that does not qualify goes back to its path if nobody has taken the path since. Never throws.
+ */
+async function removeLockWhen(lockPath: string, shouldRemove: (held: LockRecord | undefined, claimPath: string) => Promise<boolean>): Promise<void> {
+  const claim = `${lockPath}.${randomUUID()}.claim`;
+  try { await rename(lockPath, claim); } catch { return; } // already gone, or another remover claimed it first
+  try {
+    if (await shouldRemove(await readLock(claim), claim)) return;
+    await link(claim, lockPath).catch(() => undefined);
+  } catch { /* best effort: a lock that cannot be inspected is left for its holder or the stale rule */ }
+  finally { await rm(claim, { force: true }).catch(() => undefined); }
+}
+
+/** Remove this process's background-worker marker once the worker is done. Called from `finally`, so it never throws. */
+async function removeOwnBackgroundLock(dbName: string, repoId: string): Promise<void> {
+  await removeLockWhen(backgroundLockPath(dbName, repoId), async (held) => held?.pid === process.pid);
+}
+
+/** Remove a background-worker marker whose process has exited (the worker is gone and cannot clean up after itself). */
+export async function clearDeadBackgroundLock(dbName: string, repoId: string, isAlive: (pid: number) => boolean): Promise<void> {
+  await removeLockWhen(backgroundLockPath(dbName, repoId), async (held) => held?.pid === undefined || !isAlive(held.pid));
+}
+
+async function stampLock(lockPath: string, token: string): Promise<void> {
+  if ((await readLock(lockPath))?.token !== token) return;
+  const next = `${lockPath}.${token}.stamp`;
+  await writeFile(next, JSON.stringify({ pid: process.pid, at: Date.now(), token }));
+  await rename(next, lockPath).catch(() => rm(next, { force: true }));
+}
+
 /** Serialize all writes to a repository's active index across processes. */
 export async function withIndexLock<T>(db: Database.Database, repoId: string, action: () => Promise<T> | T, waitMs = 30_000): Promise<T> {
   // An in-memory database cannot be shared with another process, so it needs no cross-process lock.
   if (db.name === ':memory:') return action();
-  const lockPath = `${db.name}.${createHash('sha1').update(repoId).digest('hex')}.index.lock`;
+  const lockPath = indexLockPath(db.name, repoId);
   const started = Date.now();
   const token = randomUUID();
-  const read = async () => { try { return JSON.parse(await readFile(lockPath, 'utf8')) as { pid?: number; at?: number; token?: string }; } catch { return undefined; } };
-  // Remove a lock only while it still holds the content we judged stale, so a lock another process just created survives.
-  const removeIf = async (expected: string | undefined) => { if ((await read())?.token === expected) await rm(lockPath, { force: true }); };
   let acquired = false;
   while (!acquired) {
     try {
+      // 'wx' creates the file only if nothing holds the path, so two creators cannot both acquire.
       writeFileSync(lockPath, JSON.stringify({ pid: process.pid, at: Date.now(), token }), { flag: 'wx' });
       acquired = true;
     } catch (error) {
-      if (isStorageError(error)) { await rm(lockPath, { force: true }).catch(() => undefined); throw storageFailure(dirname(db.name), error, 64 * 1024 * 1024); }
+      if (isStorageError(error)) {
+        // Remove only a partial lock this attempt may have left (unreadable); a readable one belongs to another process.
+        await removeLockWhen(lockPath, async (held) => held === undefined);
+        throw storageFailure(dirname(db.name), error, 64 * 1024 * 1024);
+      }
       if ((error as NodeJS.ErrnoException).code !== 'EEXIST') throw error;
-      const lock = await read();
+      const lock = await readLock(lockPath);
       if (!lock) { // Unreadable: either still being written or damaged. Only a damaged one older than 5 s is removed.
         const age = await stat(lockPath).then(info => Date.now() - info.mtimeMs, () => 0);
-        if (age > 5_000) await rm(lockPath, { force: true });
+        if (age > 5_000) await removeLockWhen(lockPath, async (held) => held === undefined);
       } else {
         let alive = false;
         if (Number.isInteger(lock.pid)) { try { process.kill(lock.pid!, 0); alive = true; } catch (e) { alive = (e as NodeJS.ErrnoException).code === 'EPERM'; } }
-        // shortcut: a live holder is only taken over after 60 minutes (pid reuse), no heartbeat; add one if builds ever approach that.
-        if (!alive || Date.now() - (lock.at ?? 0) > 60 * 60_000) { await removeIf(lock.token); continue; }
+        // A live holder is taken over only once its stamp is stale (pid reuse, or a holder that stopped stamping).
+        if (!alive || Date.now() - (lock.at ?? 0) > LOCK_STALE_MS) await removeLockWhen(lockPath, async (held) => held?.token === lock.token);
       }
       if (Date.now() - started > waitMs) throw new IndexingInProgress(`Index lock wait expired after ${waitMs}ms.`);
       await new Promise(resolve => setTimeout(resolve, 50));
     }
   }
+  const stamp = setInterval(() => { stampLock(lockPath, token).catch(() => undefined); }, LOCK_STAMP_MS);
+  stamp.unref();
   try { return await action(); }
   catch (error) { if (isStorageError(error)) throw storageFailure(dirname(db.name), error, 64 * 1024 * 1024); throw error; }
-  finally { await removeIf(token); }
+  finally {
+    clearInterval(stamp);
+    // Cleanup must not replace the action's result or error, so nothing here may throw.
+    await removeLockWhen(lockPath, async (held) => held?.token === token).catch(() => undefined);
+    await removeOwnBackgroundLock(db.name, repoId).catch(() => undefined);
+  }
 }
 
 export async function indexRepositoryLocked(
@@ -150,7 +209,8 @@ export async function indexRepositoryLocked(
       saveDirectories(db, buildingId, directories);
       if (chunkInsertTrigger) db.exec('DROP TRIGGER chunks_ai');
       for (const file of candidates) {
-        if (!file.unchanged) {
+        // Skipped files carry no symbols or chunks, so they are always written fresh rather than copied.
+        if (!file.unchanged || file.skipped) {
           const stored = storeFile(db, repoId, buildingId, file, now, storeStatements);
           symbolCount += stored.symbols;
           chunkCount += stored.chunks;
@@ -199,6 +259,8 @@ export function storeFile(db: Database.Database, repoId: string, generationId: n
   };
   const language = file.language ?? detectLanguage(file.path);
   const fileId = Number(statements.file.run(repoId, generationId, file.path, file.contentHash, Math.round(file.mtimeMs), file.sizeBytes, language ?? null, now).lastInsertRowid);
+  // A skipped file keeps only its row: its stat identity is what refresh compares, and it has no text to search.
+  if (file.skipped) return { symbols: 0, chunks: 0 };
   const symbols = extractSymbols(file.content, file.path);
   for (const symbol of symbols) statements.symbol.run(fileId, symbol.name, symbol.kind, symbol.startLine, symbol.endLine);
   const chunks = chunkText(file.content, symbols);
@@ -215,7 +277,7 @@ export function storeFile(db: Database.Database, repoId: string, generationId: n
 export function applyIndexChanges(db: Database.Database, repoId: string, generationId: number, changes: Array<{ path: string; file: CandidateFile | null; oldId?: number }>, removedIds: number[], now: string): void {
   const namesFor = db.prepare('SELECT name FROM symbols WHERE file_id = ?');
   const names = new Set<string>();
-  const affected = new Set(changes.filter(change => change.file).map(change => change.path));
+  const affected = new Set(changes.filter(change => change.file && !change.file.skipped).map(change => change.path));
   const ids = [...new Set([...removedIds, ...changes.flatMap(change => change.oldId === undefined ? [] : [change.oldId])])];
   for (const id of ids) for (const { name } of namesFor.all(id) as Array<{ name: string }>) names.add(name);
   const remove = db.prepare('DELETE FROM files WHERE id = ?');
