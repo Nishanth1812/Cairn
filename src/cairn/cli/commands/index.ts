@@ -28,6 +28,7 @@ import { redactSafe } from '../../core/security/redactor.js';
 import { estimateTokens } from '../../core/estimate/tokenEstimator.js';
 import { migrateDevPulse } from '../../migration/devpulse/migrator.js';
 import { openDatabase, repairCorruptDatabase } from '../../storage/db.js';
+import { runMaintenance } from '../../storage/maintenance.js';
 import { isStorageError, storageFailure } from '../../storage/storageErrors.js';
 import { migrate } from '../../storage/migrator.js';
 import type Database from 'better-sqlite3';
@@ -177,7 +178,8 @@ export async function runCommand(args: string[], compactOutput = false): Promise
   }
   if (group === 'init') {
     await mkdir(paths.config, { recursive: true }); await mkdir(paths.instructions, { recursive: true }); await mkdir(paths.state, { recursive: true }); await mkdir(paths.cache, { recursive: true });
-    const config = await loadConfig(); await saveConfig(config);
+    const config = await loadConfig();
+    if (!existsSync(join(paths.config, 'config.json'))) await saveConfig(config);
     const db = database(false); db.close();
     const intentPath = join(paths.instructions, 'intent.md');
     if (!existsSync(intentPath)) await writeFile(intentPath, generateDefaultIntent(), 'utf8');
@@ -548,15 +550,17 @@ Fell back to a sweep after a lookup: ${stats.quality.fallbackPercent == null ? '
       const oldTelemetry = scope === 'all' ? (db.prepare("SELECT (SELECT COUNT(*) FROM tool_calls WHERE datetime(observed_at) < datetime('now', '-90 days')) + (SELECT COUNT(*) FROM usage_events WHERE datetime(observed_at) < datetime('now', '-90 days')) AS count").get() as { count: number }).count : 0;
       const dryRun = args.includes('--dry-run');
       if (!dryRun && !args.includes('--yes')) fail('Confirmation required; rerun with --yes.', 5);
+      let maintenance;
       if (!dryRun) {
         const del = db.prepare('DELETE FROM index_generations WHERE id = ?');
         db.transaction(() => {
           for (const row of rows) del.run(row.id);
           if (scope === 'all') { db.prepare("DELETE FROM tool_calls WHERE datetime(observed_at) < datetime('now', '-90 days')").run(); db.prepare("DELETE FROM usage_events WHERE datetime(observed_at) < datetime('now', '-90 days')").run(); }
         })();
+        if (scope === 'all') maintenance = runMaintenance(db, paths.state, { retentionDays: (await loadConfig()).retentionDays });
         db.exec('VACUUM');
       }
-      return { code: 0, data: { removed: dryRun ? 0 : rows.length + oldTelemetry, planned: rows.length + oldTelemetry, dryRun } };
+      return { code: 0, data: { removed: dryRun ? 0 : rows.length + oldTelemetry, planned: rows.length + oldTelemetry, dryRun, ...(maintenance ? { maintenance } : {}) } };
     } finally { db.close(); }
   }
   if (group === 'migrate' && sub === 'devpulse') {
