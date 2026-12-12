@@ -23,9 +23,10 @@
 //   fabricate zero-size sessions; they are excluded rather than miscounted.
 //
 import { createReadStream } from 'node:fs';
-import { readdir, readFile, stat } from 'node:fs/promises';
+import { readdir, stat } from 'node:fs/promises';
 import { join, isAbsolute, resolve } from 'node:path';
 import { createInterface } from 'node:readline';
+import { forEachLine } from './lineReader.js';
 import { fingerprint, safeCommandLabel, LARGE_OUTPUT_CHARS, type LargeOutputObservation, type ReadObservation, type SearchObservation } from './observations.js';
 import type { ProjectListing } from './claudeTranscript.js';
 
@@ -256,15 +257,17 @@ export class CodexTranscript {
   }
 
   async read(): Promise<void> {
-    const raw = await readFile(this.file, 'utf8'); // read errors propagate: the audit reports them, it never retry-writes
-    for (const line of `${raw}\n`.split(/\r?\n/)) {
-      const text = line.trim();
-      if (!text) continue;
+    // Streamed line by line: reading the whole rollout into one string fails once it passes V8's
+    // maximum string length, and the audit would then drop that session as unknown. Read errors
+    // propagate: the audit reports them, it never retries or writes.
+    await forEachLine(this.file, Number.POSITIVE_INFINITY, (line) => {
+      const text = line?.trim() ?? '';
+      if (!text) return;
       this.lines++;
       let entry: unknown;
-      try { entry = JSON.parse(text); } catch { this.malformedLines++; continue; } // truncated or corrupted lines are tolerated per line
+      try { entry = JSON.parse(text); } catch { this.malformedLines++; return; } // truncated or corrupted lines are tolerated per line
       this.absorb(isObject(entry) ? entry : {});
-    }
+    });
   }
 
   private absorb(entry: JsonObject): void {
