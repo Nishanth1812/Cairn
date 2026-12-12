@@ -15,6 +15,11 @@ Top-level fields:
   - `followThroughPercent` — of the lookups that returned files (in a known session), the share followed by a `Read` of one of those files before the session's next lookup; `null` until lookups with recorded paths exist. Higher is better. The returned and read paths are stored in `tool_calls.paths`.
   - `fallbackPercent` — share of `search`/`context` calls (in a known session) after which the same session ran a sweep before its next Cairn Context lookup; `null` when there were none. Lower is better.
   - `feedback` — `{ miss, bad_output, error }` counts from `cairn context feedback`
+- `observability` — says whether each number was measured, so a `0` can be told apart from "nothing was recorded". Read it before trusting `quality.fallbackPercent` or `adoption`.
+  - `lookups` — `observed` when `search` or `context` calls exist in the window, otherwise `none`
+  - `nativeSweeps` — `observed` when native sweep rows exist; `not-observed` when the PreToolUse hook (`setup --tool-hints`) has recorded none. Without sweep rows, `adoption.percent` is `null` and `fallbackPercent` cannot be measured.
+  - `fallbackPercent` — `measured` when sweep rows exist and some lookup was in a known session; otherwise `not-measured`, and the numeric `quality.fallbackPercent` (which is then `0`) means no data, not that agents never fell back
+  - `followThroughPercent` — `measured` when some lookup returned files that a later read could match; otherwise `not-measured`
 - `byRepo` — up to ten `{ repo, lookups, returned }` rows, most-used first, for `search` and `context`
 
 `cairn context feedback list [--since 7d] [--limit N] [--all]` prints open reports, newest first, then misses nobody had to report: lookups that returned nothing and searches run by hand right after a lookup (the latter needs the `--tool-hints` hook). `feedback replay <id>` shows what that query returns now, and `feedback resolve <id>...` closes reports; `--all` includes closed ones.
