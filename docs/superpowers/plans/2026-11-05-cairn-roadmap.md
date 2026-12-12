@@ -1,3 +1,5 @@
+> Historical plan: paths used the former waymark/ layout; current code lives in src/cairn/.
+
 # Cairn Workflow Roadmap
 
 **Status:** Planning proposal, 2026-11-05. No implementation is authorized by this document. The original eight-tool proposal remains in `cairn-proposed-tools.md`; this roadmap recommends how to pursue it after the market research.

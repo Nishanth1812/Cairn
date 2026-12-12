@@ -1,5 +1,32 @@
 # Changelog
 
+## Unreleased
+
+- Indexing, security, hooks, and Optimize fixes.
+- `search` accepts `--refs` in both forms: `cairn context search --refs <symbol>` (the documented form) and `cairn context search "<symbol>" --refs`, the form already in many installed CLAUDE.md and AGENTS.md files. The managed instruction text now documents `--refs <symbol>`; run `cairn context instructions sync` to refresh an installed copy.
+- The tracked-file limit (`maxTrackedFiles`) applies to every search path before indexing. An over-limit repository fails at once with the reason and the config file to raise, instead of starting a background index and waiting ten seconds.
+- `onboard --harness` is parsed and honoured: `claude-code` writes CLAUDE.md, `codex` and `opencode` write AGENTS.md, and only the selected files are touched. Without the flag both files are written, as before.
+- `repos register` and `onboard` suffix a clashing folder name (`api-2`), matching auto-onboarding. An explicit `--name` that is taken still fails.
+- Repository names match exactly first; a case-only match is used only when it is the sole candidate. A trailing word that names a repository is part of the query when run inside a registered checkout, and otherwise selects that repository with a one-line note.
+- `search --regex` refuses patterns that repeat a quantified group, such as `(a+)+`, before scanning, and reports invalid patterns before any indexing.
+- `--version` reads the version from package.json at runtime instead of a constant.
+- `instructions sync` exits 0 when it writes files; `check` and `sync --dry-run` still exit 4 while files differ.
+- The Windows dist swap (`postbuild`) retries locked renames, keeps the previous build if the swap cannot finish, and reports what to do; it lives in `tools/swap-dist.mjs`.
+- Removed an unused `waymark-compat` shim and stale comments about a blocking sweep gate that no longer exists.
+- Regex search (`search --regex`), `--exact`, `--kind`, and `--path` narrowing for lookups; identifier search matches words inside camelCase names and word stems.
+- Feedback loop: `feedback` files a verified miss, bad output, or error against a lookup this session ran; `feedback list`, `replay`, and `resolve` review it.
+- Hook timeout fixes, and repository name clash handling for folders that share a name.
+
+## 0.2.0
+
+- Optimize (`cairn optimize`): a read-only, consent-gated audit of assistant session data for Claude Code, Codex, and OpenCode, with `--host` selection, session discovery and exact session targeting, per-project rollups, live OpenCode snapshots read consistently, and `compare` for two audit reports.
+- Windows: repository lookup canonicalizes short-path working directories (for example `RUNNER~1`), so registered repos are found from any cwd spelling.
+- Search and indexing overhaul: incremental updates, ignore-aware walking, and query parsing; the command is `cairn context` (formerly the Waymark command).
+- The Optimize guide ships with the CLI (`docs/optimize.md`).
+- Agent instruction text and the Claude Code and Codex managed blocks were revised.
+- Dependency bumps: eslint 10.14, @types/better-sqlite3 9.6.
+
+
 ## 0.1.0
 
 - Uninstall preserves user instruction text surrounding Cairn's managed blocks.

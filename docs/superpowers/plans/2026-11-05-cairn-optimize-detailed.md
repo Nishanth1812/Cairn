@@ -1,3 +1,5 @@
+> Historical plan: paths used the former waymark/ layout; current code lives in src/cairn/.
+
 # Cairn Optimize Detailed Plan
 
 **Decision:** Build a local, opt-in audit first. Add automatic optimizations only after they demonstrate benefit on the user's work. Meter supplies observations as described in [its plan](2026-11-05-cairn-meter-detailed.md); Context owns retrieval and Recall owns handoff. Follow the [shared roadmap](2026-11-05-cairn-roadmap.md).
