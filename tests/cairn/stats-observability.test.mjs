@@ -45,3 +45,25 @@ test('once a sweep is observed after a lookup, the fallback value is measured', 
   assert.equal(observability.fallbackPercent, 'measured');
   assert.equal(typeof quality.fallbackPercent, 'number');
 });
+
+test('subagent reads and sweeps under the parent session key count toward follow-through and fallback', () => {
+  const subSession = { ...env, CLAUDE_CODE_SESSION_ID: 'subparent' };
+  spawnSync('node', ['--no-warnings', BIN, 'search', 'computeInvoiceTotal'], { cwd: repo, env: subSession, encoding: 'utf8' });
+  const subRead = spawnSync('node', ['--no-warnings', BIN, 'hook', 'pre-tool-use'], {
+    cwd: repo,
+    env,
+    encoding: 'utf8',
+    input: JSON.stringify({ session_id: 'subparent', agent_id: 'agent-7', cwd: repo, tool_name: 'Read', tool_input: { file_path: join(repo, 'src', 'billing.js'), offset: 1, limit: 10 } }),
+  });
+  assert.equal(subRead.status, 0);
+  const subSweep = spawnSync('node', ['--no-warnings', BIN, 'hook', 'pre-tool-use'], {
+    cwd: repo,
+    env,
+    encoding: 'utf8',
+    input: JSON.stringify({ session_id: 'subparent', agent_id: 'agent-7', cwd: repo, tool_name: 'Grep', tool_input: { pattern: 'computeInvoiceTotal' } }),
+  });
+  assert.equal(subSweep.status, 0);
+  const { quality } = cli(['stats'], subSession);
+  assert.ok(quality.followThroughPercent > 0, `expected subagent Read to count as follow-through, got ${quality.followThroughPercent}`);
+  assert.ok(quality.fallbackPercent > 0, `expected subagent Grep to count as fallback, got ${quality.fallbackPercent}`);
+});

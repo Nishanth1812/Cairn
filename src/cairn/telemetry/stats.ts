@@ -41,14 +41,19 @@ export function lookupSignals(db: Database.Database, since?: string) {
   return { empty, fallbacks: fallbackSignals(db, from) };
 }
 
-// Session keys are "<session>-" for lookups and "<session>-<agent>" for hook sweeps, so a sweep belongs to every lookup
-// whose key is a prefix of its own. Exact prefix keys are looked up through idx_tool_calls_session; the old LIKE join scanned
-// every earlier lookup for every sweep.
+// Session keys are "<session>-" for lookups and "<session>-<agent>" for hook sweeps, so a sweep belongs to either
+// its exact key or the parent "<session>-" key. Looking up those 1-2 exact keys uses idx_tool_calls_session.
+function sessionRootKey(session: string): string {
+  const sep = session.lastIndexOf('-');
+  return sep >= 0 ? session.slice(0, sep + 1) : session;
+}
+
 function latestLookupFor(db: Database.Database, sweepSession: string, beforeId: number): { query: string | null; repoName: string | null; observedAt: string } | undefined {
-  const prefixes = [...sweepSession].map((_, index) => sweepSession.slice(0, index + 1));
+  const rootKey = sessionRootKey(sweepSession);
+  const keys = rootKey === sweepSession ? [sweepSession] : [sweepSession, rootKey];
   return db.prepare(`SELECT t.query AS query, r.display_name AS repoName, t.observed_at AS observedAt FROM tool_calls t LEFT JOIN repositories r ON r.id = t.repo_id
-    WHERE t.tool IN ('search','context') AND t.session IN (${prefixes.map(() => '?').join(',')}) AND t.id < ? ORDER BY t.id DESC LIMIT 1`)
-    .get(...prefixes, beforeId) as { query: string | null; repoName: string | null; observedAt: string } | undefined;
+    WHERE t.tool IN ('search','context') AND t.session IN (${keys.map(() => '?').join(',')}) AND t.id < ? ORDER BY t.id DESC LIMIT 1`)
+    .get(...keys, beforeId) as { query: string | null; repoName: string | null; observedAt: string } | undefined;
 }
 
 function fallbackSignals(db: Database.Database, from: string): Array<{ repo: string | null; query: string | null; followed: string }> {
@@ -75,9 +80,10 @@ export function formatSignals({ empty, fallbacks }: ReturnType<typeof lookupSign
 /** Did Cairn Context answer, or did the agent fall back? Everything comes from rows already written; nothing is estimated. */
 function qualityStats(db: Database.Database, since?: string) {
   const s = since ?? null;
-  // A lookup "fell back" when the same session ran a sweep after it and before its next Cairn Context lookup.
+  // A lookup "fell back" when the same session (or one of its subagents "<session>-<agent>") ran a sweep after it and before its next Cairn Context lookup.
   const fallback = db.prepare(`SELECT COUNT(*) AS lookups, COALESCE(SUM(EXISTS(
-      SELECT 1 FROM tool_calls n WHERE n.session = t.session AND n.tool IN (${SWEEP_LIST}) AND n.id > t.id
+      SELECT 1 FROM tool_calls n WHERE (n.session = t.session OR (substr(t.session, -1) = '-' AND n.session >= t.session AND n.session <= t.session || char(1114111)))
+        AND n.tool IN (${SWEEP_LIST}) AND n.id > t.id
         AND n.id < COALESCE((SELECT MIN(w.id) FROM tool_calls w WHERE w.session = t.session AND w.tool IN ('search','context') AND w.id > t.id), 9223372036854775807))), 0) AS fellBack
     FROM tool_calls t WHERE t.tool IN ('search','context') AND t.session IS NOT NULL AND (? IS NULL OR t.observed_at>=?)`).get(s, s) as { lookups: number; fellBack: number };
   const feedback = db.prepare('SELECT kind, COUNT(*) AS n FROM lookup_feedback WHERE (? IS NULL OR observed_at>=?) GROUP BY kind').all(s, s) as { kind: string; n: number }[];
@@ -94,15 +100,25 @@ function qualityStats(db: Database.Database, since?: string) {
  */
 function followThrough(db: Database.Database, since: string | null): number | null {
   const rows = db.prepare(`SELECT session, tool, paths FROM tool_calls WHERE session IS NOT NULL AND tool IN ('search','context','Read','Read-whole') AND (paths IS NOT NULL OR tool IN ('search','context'))
-    AND (? IS NULL OR observed_at>=?) ORDER BY session, id`).all(since, since) as { session: string; tool: string; paths: string | null }[];
-  let eligible = 0, used = 0, session = '', open: Set<string> | null = null, hit = false;
-  const close = () => { if (open) { eligible++; if (hit) used++; } open = null; hit = false; };
+    AND (? IS NULL OR observed_at>=?) ORDER BY id`).all(since, since) as { session: string; tool: string; paths: string | null }[];
+  let eligible = 0, used = 0;
+  const openBySession = new Map<string, { open: Set<string> | null; hit: boolean }>();
+  const close = (key: string) => {
+    const state = openBySession.get(key);
+    if (state?.open) { eligible++; if (state.hit) used++; }
+    openBySession.delete(key);
+  };
   for (const row of rows) {
-    if (row.session !== session) { close(); session = row.session; }
+    const key = sessionRootKey(row.session);
     const paths = row.paths ? JSON.parse(row.paths) as string[] : [];
-    if (row.tool === 'search' || row.tool === 'context') { close(); open = paths.length ? new Set(paths) : null; } // a lookup that returned nothing still ends the previous one
-    else if (open && paths.some((path) => open!.has(path))) hit = true;
+    if (row.tool === 'search' || row.tool === 'context') {
+      close(key);
+      if (paths.length) openBySession.set(key, { open: new Set(paths), hit: false });
+    } else {
+      const state = openBySession.get(key);
+      if (state?.open && paths.some((path) => state.open!.has(path))) state.hit = true;
+    }
   }
-  close();
+  for (const key of [...openBySession.keys()]) close(key);
   return eligible ? Math.round(100 * used / eligible) : null;
 }
