@@ -2,11 +2,11 @@
 // It parses only the fields the audit reports on; file content and tool output are measured
 // (lengths, truncated hashes) and never retained or emitted. Unknown shapes are skipped and
 // counted, so a host version change degrades to fewer observations instead of a false report.
-import { createReadStream } from 'node:fs';
 import { readdir, stat } from 'node:fs/promises';
 import { createHash } from 'node:crypto';
 import { join } from 'node:path';
 import { fingerprint, identityKey, redactAndClip, redactPath, safeCommandLabel, LARGE_OUTPUT_CHARS, type LargeOutputObservation, type ReadObservation, type SearchObservation, type UsageTotals } from './observations.js';
+import { forEachLine } from './lineReader.js';
 
 type JsonObject = Record<string, unknown>;
 
@@ -93,28 +93,11 @@ export class ClaudeTranscript {
   constructor(readonly sessionId: string, readonly file: string, readonly project: string, readonly bytes: number) {}
 
   async read(): Promise<void> {
-    const stream = createReadStream(this.file, { encoding: 'utf8' });
-    let rest = '';
-    let oversized = false;
-    try {
-      for await (const chunk of stream) {
-        let remaining = rest + chunk;
-        let end: number;
-        while ((end = remaining.indexOf('\n')) >= 0) {
-          const line = remaining.slice(0, end).replace(/\r$/, '');
-          if (oversized || line.length > MAX_LINE_CHARS) { this.lines++; this.malformedLines++; }
-          else this.absorbLine(line);
-          oversized = false;
-          remaining = remaining.slice(end + 1);
-        }
-        if (oversized || remaining.length > MAX_LINE_CHARS) { oversized = true; rest = ''; }
-        else rest = remaining;
-      }
-      if (oversized) { this.lines++; this.malformedLines++; }
-      else if (rest) this.absorbLine(rest.replace(/\r$/, ''));
-    } finally {
-      stream.destroy();
-    }
+    // Lines over the cap are counted as malformed without being retained (see forEachLine).
+    await forEachLine(this.file, MAX_LINE_CHARS, (line) => {
+      if (line === null) { this.lines++; this.malformedLines++; }
+      else this.absorbLine(line);
+    });
   }
 
   private absorbLine(line: string): void {
