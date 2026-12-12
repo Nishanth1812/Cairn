@@ -1,7 +1,7 @@
 import type Database from 'better-sqlite3';
 import { posix as path } from 'node:path';
 import type { SearchResult } from './types.js';
-import { maskCommentsAndStrings } from '../core/referenceSites.js';
+import { classifyReferenceLine, maskCommentsAndStrings, wildcardReexportSpecifier } from '../core/referenceSites.js';
 import { queryTerms } from './query.js';
 
 export interface ReferenceHit { path: string; line: number; name: string; kind: string; referenceKind: 'call' | 'import' | 're-export' | 'module-level'; groupName: string }
@@ -83,13 +83,13 @@ function scanReferences(db: Database.Database, repoId: string, name: string): Re
       SELECT DISTINCT f.id
       FROM chunks c JOIN files f ON f.id = c.file_id
       WHERE f.repo_id = ? AND f.generation_id = ?
-        AND f.language IN ('typescript', 'javascript', 'python', 'go', 'rust', 'java', 'c', 'cpp')
+        AND f.language IN ('typescript', 'javascript', 'python', 'go', 'rust', 'java', 'c', 'cpp', 'csharp')
         AND (instr(c.safe_text, ?) > 0 OR (instr(c.safe_text, 'export') > 0 AND instr(c.safe_text, '*') > 0))
     )
     SELECT f.path, c.start_line AS startLine, c.safe_text AS safeText
     FROM candidates x JOIN files f ON f.id = x.id JOIN chunks c ON c.file_id = f.id
     WHERE f.repo_id = ? AND f.generation_id = ?
-      AND f.language IN ('typescript', 'javascript', 'python', 'go', 'rust', 'java', 'c', 'cpp')
+      AND f.language IN ('typescript', 'javascript', 'python', 'go', 'rust', 'java', 'c', 'cpp', 'csharp')
     ORDER BY f.path, c.start_line
   `).all(repoId, state.active_generation, name, repoId, state.active_generation) as Array<{ path: string; startLine: number; safeText: string }>;
   const identifier = new RegExp(`(?<![\\p{L}\\p{N}_$])${escapeRegex(name)}(?![\\p{L}\\p{N}_$])`, 'gu');
@@ -98,33 +98,35 @@ function scanReferences(db: Database.Database, repoId: string, name: string): Re
   let lastLine = 0;
   let blockComment = false;
   let stringDelimiter = '';
+  let templateBraces: number[] = [];
+  let inImport = false;
   for (const chunk of chunks) {
-    if (chunk.path !== currentPath) { currentPath = chunk.path; lastLine = 0; blockComment = false; stringDelimiter = ''; }
+    if (chunk.path !== currentPath) { currentPath = chunk.path; lastLine = 0; blockComment = false; stringDelimiter = ''; templateBraces = []; inImport = false; }
     const lines = chunk.safeText.split('\n');
     for (let offset = 0; offset < lines.length; offset++) {
       const lineNumber = chunk.startLine + offset;
       if (lineNumber <= lastLine) continue; // chunks overlap; only inspect each physical line once.
-      if (lastLine && lineNumber !== lastLine + 1) { blockComment = false; stringDelimiter = ''; }
+      if (lastLine && lineNumber !== lastLine + 1) { blockComment = false; stringDelimiter = ''; templateBraces = []; inImport = false; }
       lastLine = lineNumber;
       const sourceLine = lines[offset]!;
-      const code = maskCommentsAndStrings(sourceLine, { blockComment, stringDelimiter }, (state) => { blockComment = state.blockComment; stringDelimiter = state.stringDelimiter; }, /\.py$/i.test(chunk.path));
+      const code = maskCommentsAndStrings(sourceLine, { blockComment, stringDelimiter, templateBraces }, (state) => {
+        blockComment = state.blockComment;
+        stringDelimiter = state.stringDelimiter;
+        templateBraces = state.templateBraces ?? [];
+      }, /\.py$/i.test(chunk.path));
       const owner = (byFile.get(chunk.path) ?? []).filter((symbol) => symbol.startLine <= lineNumber && symbol.endLine >= lineNumber)
         .sort((a, b) => (a.endLine - a.startLine) - (b.endLine - b.startLine))[0];
+      const { referenceKind, nextInImport } = classifyReferenceLine(sourceLine, code, Boolean(owner), inImport);
+      inImport = nextInImport;
       for (const match of code.matchAll(identifier)) {
         const before = code.slice(0, match.index);
         if (owner?.name === name && owner.startLine === lineNumber && /(?:function|class|interface|type|const|let|var)\s+$/.test(before)) continue;
-        const importLine = /^\s*import\b/.test(sourceLine);
-        const exportLine = /^\s*export\b/.test(sourceLine);
-        let referenceKind: ReferenceHit['referenceKind'];
-        if (importLine) referenceKind = 'import';
-        else if (exportLine && /^\s*export\s+(?:type\s+)?(?:\{|\*)/.test(sourceLine)) referenceKind = 're-export';
-        else referenceKind = owner ? 'call' : 'module-level';
         const groupName = owner?.name ?? 'module level';
         const hit = { path: chunk.path, line: lineNumber, name: groupName, kind: owner?.kind ?? 'module', referenceKind, groupName };
         hits.set(`${hit.path}:${hit.line}:${hit.referenceKind}`, hit);
       }
       // `export *` carries no identifier, so connect only explicit relative JS/TS module paths to the target declaration file.
-      const wildcard = sourceLine.match(/^\s*export\s+(?:type\s+)?\*\s+from\s+['"]([^'"]+)['"]/)?.[1];
+      const wildcard = wildcardReexportSpecifier(sourceLine);
       if (wildcard && targetModules.has(resolveModule(chunk.path, wildcard))) {
         const hit = { path: chunk.path, line: lineNumber, name: 'module level', kind: 'module', referenceKind: 're-export' as const, groupName: 'module level' };
         hits.set(`${hit.path}:${hit.line}:${hit.referenceKind}`, hit);
@@ -137,9 +139,9 @@ function scanReferences(db: Database.Database, repoId: string, name: string): Re
 
 function searchIndexedReferences(db: Database.Database, repoId: string, generationId: number, name: string, targets: Array<{ path: string }>): ReferenceHit[] {
   const targetModules = new Set(targets.map(({ path: file }) => stripSourceExtension(file)));
-  const rows = db.prepare("SELECT f.path, r.line, r.group_name AS name, r.symbol_kind AS kind, r.reference_kind AS referenceKind, r.group_name AS groupName FROM reference_sites r JOIN files f ON f.id = r.file_id WHERE r.identifier = ? AND f.repo_id = ? AND f.generation_id = ? AND f.language IN ('typescript', 'javascript', 'python', 'go', 'rust', 'java', 'c', 'cpp')")
+  const rows = db.prepare("SELECT f.path, r.line, r.group_name AS name, r.symbol_kind AS kind, r.reference_kind AS referenceKind, r.group_name AS groupName FROM reference_sites r JOIN files f ON f.id = r.file_id WHERE r.identifier = ? AND f.repo_id = ? AND f.generation_id = ? AND f.language IN ('typescript', 'javascript', 'python', 'go', 'rust', 'java', 'c', 'cpp', 'csharp')")
     .all(name, repoId, generationId) as ReferenceHit[];
-  const wildcards = db.prepare("SELECT f.path, r.line, r.specifier FROM reference_sites r JOIN files f ON f.id = r.file_id WHERE r.identifier = '' AND r.specifier IS NOT NULL AND f.repo_id = ? AND f.generation_id = ? AND f.language IN ('typescript', 'javascript', 'python', 'go', 'rust', 'java', 'c', 'cpp')")
+  const wildcards = db.prepare("SELECT f.path, r.line, r.specifier FROM reference_sites r JOIN files f ON f.id = r.file_id WHERE r.identifier = '' AND r.specifier IS NOT NULL AND f.repo_id = ? AND f.generation_id = ? AND f.language IN ('typescript', 'javascript', 'python', 'go', 'rust', 'java', 'c', 'cpp', 'csharp')")
     .all(repoId, generationId) as Array<{ path: string; line: number; specifier: string }>;
   for (const wildcard of wildcards) {
     if (!targetModules.has(resolveModule(wildcard.path, wildcard.specifier))) continue;

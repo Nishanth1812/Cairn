@@ -289,7 +289,9 @@ export function applyIndexChanges(db: Database.Database, repoId: string, generat
     const inserted = findFile.get(generationId, path) as { id: number };
     for (const { name } of namesFor.all(inserted.id) as Array<{ name: string }>) names.add(name);
   }
-  const namesList = [...names];
+  const fileCount = (db.prepare('SELECT COUNT(*) AS n FROM files WHERE generation_id = ?').get(generationId) as { n: number }).n;
+  const TRIVIAL_NAMES = new Set(['id', 'get', 'set', 'name', 'run', 'map', 'key', 'val', 'err', 'res', 'req', 'ctx', 'db', 'fs']);
+  const namesList = [...names].filter(name => fileCount <= 50 || (name.length > 2 && !TRIVIAL_NAMES.has(name)));
   const allFiles = namesList.some(name => !/[\p{L}\p{N}]/u.test(name));
   if (!allFiles) {
     const candidates = db.prepare('SELECT DISTINCT f.path FROM chunk_fts JOIN chunks c ON c.id = chunk_fts.rowid JOIN files f ON f.id = c.file_id WHERE chunk_fts MATCH ? AND f.generation_id = ?');
@@ -325,14 +327,44 @@ export function populateReferenceSites(db: Database.Database, generationId: numb
   }
   if (!paths) db.prepare('INSERT OR IGNORE INTO reference_index_generations(generation_id) VALUES (?)').run(generationId);
 }
+function sharedDirPrefix(a: string, b: string): number {
+  const partsA = a.split('/');
+  const partsB = b.split('/');
+  const limit = Math.min(partsA.length - 1, partsB.length - 1);
+  let shared = 0;
+  for (let i = 0; i < limit; i++) {
+    if (partsA[i] !== partsB[i]) break;
+    shared++;
+  }
+  return shared;
+}
+
+function rankTargetIds(sourceFileId: number, sourcePath: string, candidates: Array<{ id: number; fileId: number; path: string }>): number[] {
+  if (candidates.length <= 5) return candidates.map((c) => c.id);
+  const sourceDir = sourcePath.slice(0, Math.max(0, sourcePath.lastIndexOf('/')));
+  return [...candidates].sort((a, b) => {
+    const aSameFile = a.fileId === sourceFileId ? 0 : 1;
+    const bSameFile = b.fileId === sourceFileId ? 0 : 1;
+    if (aSameFile !== bSameFile) return aSameFile - bSameFile;
+    const aSameDir = a.path.slice(0, Math.max(0, a.path.lastIndexOf('/'))) === sourceDir ? 0 : 1;
+    const bSameDir = b.path.slice(0, Math.max(0, b.path.lastIndexOf('/'))) === sourceDir ? 0 : 1;
+    if (aSameDir !== bSameDir) return aSameDir - bSameDir;
+    const sharedDelta = sharedDirPrefix(sourcePath, b.path) - sharedDirPrefix(sourcePath, a.path);
+    if (sharedDelta !== 0) return sharedDelta;
+    return a.path.localeCompare(b.path);
+  }).slice(0, 5).map((c) => c.id);
+}
+
 function populateReferenceEdges(db: Database.Database, generationId: number, paths?: string[]): void {
-  const symbols = db.prepare('SELECT s.id, s.file_id AS fileId, s.name, s.start_line AS startLine, s.end_line AS endLine FROM symbols s JOIN files f ON f.id = s.file_id WHERE f.generation_id = ? ORDER BY f.path, s.start_line').all(generationId) as Array<{ id: number; fileId: number; name: string; startLine: number; endLine: number }>;
-  const targets = new Map<string, number[]>();
+  const symbols = db.prepare('SELECT s.id, s.file_id AS fileId, f.path AS path, s.name, s.start_line AS startLine, s.end_line AS endLine FROM symbols s JOIN files f ON f.id = s.file_id WHERE f.generation_id = ? ORDER BY f.path, s.start_line').all(generationId) as Array<{ id: number; fileId: number; path: string; name: string; startLine: number; endLine: number }>;
+  const targets = new Map<string, Array<{ id: number; fileId: number; path: string }>>();
   const byFile = new Map<number, typeof symbols>();
+  const pathByFileId = new Map<number, string>();
   for (const symbol of symbols) {
-    const targetIds = targets.get(symbol.name) ?? [];
-    targetIds.push(symbol.id);
-    targets.set(symbol.name, targetIds);
+    pathByFileId.set(symbol.fileId, symbol.path);
+    const targetList = targets.get(symbol.name) ?? [];
+    targetList.push({ id: symbol.id, fileId: symbol.fileId, path: symbol.path });
+    targets.set(symbol.name, targetList);
     const fileSymbols = byFile.get(symbol.fileId) ?? [];
     fileSymbols.push(symbol);
     byFile.set(symbol.fileId, fileSymbols);
@@ -351,8 +383,10 @@ function populateReferenceEdges(db: Database.Database, generationId: number, pat
   }
   const insert = db.prepare("INSERT OR IGNORE INTO edges (source_symbol_id, target_symbol_id, target_text, kind, confidence) VALUES (?, ?, ?, 'reference', 1)");
   const counts = new Map<number, Set<number>>();
+  const rankedCache = new Map<string, number[]>();
   for (const chunk of chunks) {
     const owners = byFile.get(chunk.fileId) ?? [];
+    const sourcePath = pathByFileId.get(chunk.fileId) ?? '';
     const lines = chunk.safeText.split('\n');
     const active: typeof owners = [];
     let nextOwner = 0;
@@ -363,9 +397,15 @@ function populateReferenceEdges(db: Database.Database, generationId: number, pat
       const source = active.reduce<(typeof owners)[number] | undefined>((best, symbol) => !best || symbol.endLine - symbol.startLine < best.endLine - best.startLine ? symbol : best, undefined);
       if (!source || (counts.get(source.id)?.size ?? 0) >= 100) continue;
       for (const [name] of lines[offset]!.matchAll(/[A-Za-z_$][\w$]*/g)) {
-        const matches = targets.get(name) ?? [];
-        for (let target = 0; target < Math.min(5, matches.length); target++) {
-          const targetId = matches[target]!;
+        const matches = targets.get(name);
+        if (!matches?.length) continue;
+        const cacheKey = `${chunk.fileId}:${name}`;
+        let ranked = rankedCache.get(cacheKey);
+        if (!ranked) {
+          ranked = rankTargetIds(chunk.fileId, sourcePath, matches);
+          rankedCache.set(cacheKey, ranked);
+        }
+        for (const targetId of ranked) {
           if (targetId === source.id) continue;
           let seen = counts.get(source.id);
           if (!seen) counts.set(source.id, seen = new Set());
