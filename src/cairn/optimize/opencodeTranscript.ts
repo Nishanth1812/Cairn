@@ -1,5 +1,5 @@
 // Reader for local OpenCode session data in its current SQLite format. Read-only: a quiet
-// database is opened immutable; a live one is opened read-only only long enough to make a
+// database is opened read-only; a live one is opened read-only only long enough to make a
 // private SQLite backup, which is then read-only. A live journal/WAL sidecar
 // uses SQLite's online backup API to make a consistent point-in-time snapshot
 // (including committed WAL content) in a private temporary directory. The main
@@ -38,18 +38,19 @@
 // The pre-SQLite flat-file layout (storage/session|message|part JSON files) is intentionally
 // not read: it is frozen at migration time and has no verified reader here, so sessions that
 // exist only there are reported as unavailable, never as zero.
-import { existsSync, mkdtempSync, rmSync, statSync } from 'node:fs';
-import { homedir, tmpdir } from 'node:os';
-import { isAbsolute, join, resolve } from 'node:path';
-import { performance } from 'node:perf_hooks';
-import { pathToFileURL } from 'node:url';
+import { homedir } from 'node:os';
+import { isAbsolute, join } from 'node:path';
 import type Database from 'better-sqlite3';
 import { DataError } from './errors.js';
+import { openReadOnlySqlite } from './readOnlySqlite.js';
+import { selectProjects } from './projects.js';
 import {
   addUsage,
   fingerprint,
   identityKey,
   LARGE_OUTPUT_CHARS,
+  redactAndClip,
+  redactPath,
   safeCommandLabel,
   type LargeOutputObservation,
   type ReadObservation,
@@ -79,17 +80,6 @@ const isoTime = (value: unknown): string | undefined => {
 const emptyUsage = (): UsageTotals => ({ inputTokens: 0, outputTokens: 0, cacheReadTokens: 0, cacheCreationTokens: 0 });
 const sqliteCode = (error: unknown): string =>
   error instanceof Error && 'code' in error ? String((error as { code?: unknown }).code ?? 'error') : 'error';
-const projectKey = (path: string): string => {
-  if (/^[a-zA-Z]:(?:[\\/]|$)/.test(path) || path.startsWith('\\\\') || path.includes('\\')) return identityKey(path);
-  const absolute = path.startsWith('/');
-  const parts: string[] = [];
-  for (const part of path.split('/')) {
-    if (!part || part === '.') continue;
-    if (part === '..' && parts.length && parts[parts.length - 1] !== '..') parts.pop();
-    else if (part !== '..' || !absolute) parts.push(part);
-  }
-  return `${absolute ? '/' : ''}${parts.join('/')}`;
-};
 
 // ---------------------------------------------------------------------------
 // Paths (XDG / OPENCODE_DB), mirroring upstream global-roots and database-path.
@@ -117,150 +107,6 @@ export function opencodeDatabasePath(options: OpenCodePathOptions = {}): string 
   const override = env.OPENCODE_DB;
   if (override) return override === ':memory:' ? override : isAbsolute(override) ? override : join(opencodeDataRoot(options), override);
   return join(opencodeDataRoot(options), 'opencode.db');
-}
-
-// ---------------------------------------------------------------------------
-// Read-only opening. Without sidecars, a file: URI with mode=ro&immutable=1
-// reads the main file directly. With a live sidecar, a consistent point-in-time
-// snapshot is taken with SQLite's online backup API into a private temporary
-// snapshot directory (never next to the source) and the snapshot is opened
-// read-only instead: the main database and WAL are never checkpointed, written or deleted,
-// though SQLite may create or update transient reader marks in the source -shm file,
-// and a snapshot that cannot be taken or opened fails honestly rather than
-// reporting stale data as fresh. The backup includes committed WAL content as
-// of the backup transaction, so WAL data is visible and consistent; opening
-// the source as immutable would hide that WAL, so the source is opened
-// read-only (not immutable) only for the backup, and the standalone snapshot
-// is opened immutable read-only. Source changes after the backup are expected
-// for a live database and do not invalidate the snapshot.
-// ---------------------------------------------------------------------------
-
-const SIDECAR_SUFFIXES = ['-wal', '-shm', '-journal'] as const;
-
-interface OpenHandle {
-  db: Db;
-  bytes: number;
-  close: () => void;
-  verify: () => void;
-}
-
-const SNAPSHOT_TIMEOUT_MS = 5 * 60 * 1000;
-
-interface FileStamp {
-  size: number;
-  mtimeMs: number;
-  ctimeMs: number;
-}
-
-const stampOf = (path: string): FileStamp => {
-  const stat = statSync(path);
-  return { size: stat.size, mtimeMs: stat.mtimeMs, ctimeMs: stat.ctimeMs };
-};
-
-const stampChanged = (before: FileStamp, after: FileStamp): boolean =>
-  before.size !== after.size || before.mtimeMs !== after.mtimeMs || before.ctimeMs !== after.ctimeMs;
-
-const cleanupDir = (dir: string | undefined): void => {
-  if (dir) rmSync(dir, { recursive: true, force: true });
-};
-
-async function openReadOnly(databasePath: string): Promise<OpenHandle> {
-  if (databasePath === ':memory:') throw new DataError('OpenCode database path is ":memory:"; there is no local file to read.');
-  if (!existsSync(databasePath)) {
-    throw new DataError(
-      `No OpenCode database found at ${databasePath}. Either OpenCode has not run here, its database lives somewhere else (XDG_DATA_HOME / OPENCODE_DB), or it uses a release-channel database (opencode-<channel>.db) that this reader does not discover.`,
-    );
-  }
-  if (SIDECAR_SUFFIXES.some((suffix) => existsSync(`${databasePath}${suffix}`))) return openSnapshotReadOnly(databasePath);
-  try {
-    const DatabaseCtor = (await import('better-sqlite3')).default;
-    const initial = stampOf(databasePath);
-    const uri = `${pathToFileURL(resolve(databasePath)).href}?mode=ro&immutable=1`;
-    const db = new DatabaseCtor(uri, { readonly: true, fileMustExist: true });
-    if (SIDECAR_SUFFIXES.some((suffix) => existsSync(`${databasePath}${suffix}`))) {
-      db.close();
-      // A live sidecar appeared after we checked; fall back to a backed-up
-      // snapshot rather than failing or reading a torn immutable file.
-      return openSnapshotReadOnly(databasePath);
-    }
-    return {
-      db,
-      bytes: initial.size,
-      close: () => db.close(),
-      verify: () => {
-        const current = stampOf(databasePath);
-        if (stampChanged(initial, current) || SIDECAR_SUFFIXES.some((suffix) => existsSync(`${databasePath}${suffix}`))) {
-          throw new DataError(`OpenCode database at ${databasePath} changed while it was being read; a fresh consistent read is unavailable and its sessions are excluded as unknown.`);
-        }
-      },
-    };
-  } catch (error) {
-    if (error instanceof DataError) throw error;
-    throw new DataError(`OpenCode database at ${databasePath} could not be opened in immutable read-only mode (${sqliteCode(error)}); its sessions are excluded as unknown.`);
-  }
-}
-
-async function openSnapshotReadOnly(databasePath: string): Promise<OpenHandle> {
-  let snapshotDir: string | undefined;
-  let source: Db | undefined;
-  let phase = 'prepare the private snapshot';
-  try {
-    snapshotDir = mkdtempSync(join(tmpdir(), 'cairn-opencode-snap-'));
-    const snapshotPath = join(snapshotDir, 'opencode.db');
-    const DatabaseCtor = (await import('better-sqlite3')).default;
-    // SQLite's online backup API takes a consistent point-in-time snapshot
-    // of a live WAL/journal-mode database, including committed WAL content,
-    // without checkpointing or changing the main database or WAL. SQLite may
-    // create or update transient reader marks in the source -shm file. The
-    // source is opened read-only (not immutable, which would hide the WAL)
-    // only as the backup source; the standalone backup is then opened
-    // read-only and is immune to later source writes.
-    phase = 'open the live database read-only';
-    source = new DatabaseCtor(databasePath, { readonly: true, fileMustExist: true });
-    source.pragma('busy_timeout = 5000');
-    const deadline = performance.now() + SNAPSHOT_TIMEOUT_MS;
-    phase = 'create the consistent SQLite backup';
-    await source.backup(snapshotPath, {
-      progress: (): number => {
-        if (performance.now() >= deadline) {
-          throw new DataError(`OpenCode database at ${databasePath} could not be snapshotted within ${SNAPSHOT_TIMEOUT_MS / 1000} seconds; its sessions are excluded as unknown.`);
-        }
-        return 100;
-      },
-    });
-    source.close();
-    source = undefined;
-    phase = 'open the private snapshot read-only';
-    const db = new DatabaseCtor(snapshotPath, { readonly: true, fileMustExist: true });
-    if (SIDECAR_SUFFIXES.some((suffix) => existsSync(`${snapshotPath}${suffix}`))) {
-      db.close();
-      throw new DataError(`OpenCode database snapshot for ${databasePath} could not be opened without writing next to it; its sessions are excluded as unknown.`);
-    }
-    const snapshotStamp = stampOf(snapshotPath);
-    return {
-      db,
-      bytes: snapshotStamp.size,
-      close: () => {
-        try {
-          db.close();
-        } finally {
-          cleanupDir(snapshotDir);
-        }
-      },
-      verify: () => {
-        // The snapshot is private and stable; only a change to the snapshot
-        // itself (never an expected change to the live source) invalidates it.
-        if (stampChanged(snapshotStamp, stampOf(snapshotPath))) {
-          throw new DataError(`OpenCode database snapshot for ${databasePath} changed while it was being read; a fresh consistent read is unavailable and its sessions are excluded as unknown.`);
-        }
-      },
-    };
-  } catch (error) {
-    try { source?.close(); } catch { /* Preserve the backup error and still remove the private snapshot. */ }
-    finally { cleanupDir(snapshotDir); }
-    if (error instanceof DataError) throw error;
-    throw new DataError(`OpenCode database at ${databasePath} could not ${phase} (${sqliteCode(error)}: ${error instanceof Error ? error.message : String(error)}); its sessions are excluded as unknown.`);
-  }
 }
 
 // ---------------------------------------------------------------------------
@@ -342,6 +188,8 @@ export interface OpenCodeSessionSummary {
   malformedRows: number;
   toolCalls: number;
   toolResultChars: number;
+  /** True when neither the v1 nor the v2 schema holds any message or part row for this session. */
+  yieldedNothing: boolean;
   reads: ReadObservation[];
   searches: SearchObservation[];
   largeOutputs: LargeOutputObservation[];
@@ -434,19 +282,24 @@ interface ToolEvent {
   outputText: string;
 }
 
+// Tool targets and search fields are redacted here, at the reader, and again centrally in the
+// audit: a raw path, pattern or output label must never leave this module.
 function describeToolTarget(event: ToolEvent): string {
   const input = event.input ?? {};
   const file = asString(input.filePath) ?? asString(input.path);
-  if (event.tool === 'read' && file) return identityKey(file);
+  if (event.tool === 'read' && file) return redactAndClip(identityKey(file));
   if (event.tool === 'bash' || event.tool === 'shell') {
     const command = asString(input.command);
     // Raw command text is never reported; only the executable name is evidence.
     return command ? safeCommandLabel(command) : event.tool;
   }
   const pattern = asString(input.pattern);
-  if (pattern && (event.tool === 'grep' || event.tool === 'glob')) return `pattern ${pattern}`;
+  if (pattern && (event.tool === 'grep' || event.tool === 'glob')) return `pattern ${redactAndClip(pattern)}`;
   return event.tool;
 }
+
+// Tools that change a file. A read after one of these is a new version of that file.
+const FILE_WRITING_TOOLS = new Set(['edit', 'write', 'patch', 'multiedit']);
 
 class SessionAccumulator {
   messages = 0;
@@ -460,7 +313,7 @@ class SessionAccumulator {
   private startedAt?: string;
   private endedAt?: string;
   private readonly usageByModel = new Map<string, UsageTotals>();
-  private readonly reads = new Map<string, ReadObservation & { labels: Set<string> }>();
+  private readonly reads = new Map<string, ReadObservation & { labels: Set<string>; seen: Set<string>; editEpoch: number; rangedEpoch: number }>();
   private readonly searches = new Map<string, SearchObservation>();
   private readonly largeOutputs: LargeOutputObservation[] = [];
 
@@ -496,41 +349,63 @@ class SessionAccumulator {
       this.largeOutputs.push({ tool: event.tool, target: describeToolTarget(event), chars: text.length, fingerprint: fingerprint(text) });
     }
     const input = event.input ?? {};
+    const file = asString(input.filePath) ?? asString(input.path);
+    if (file && FILE_WRITING_TOOLS.has(event.tool)) {
+      const key = identityKey(file);
+      const record = this.reads.get(key);
+      if (record) record.editEpoch++;
+      else this.touchRead(key, file, iso).editEpoch++;
+    }
     if (event.tool === 'read') {
-      const file = asString(input.filePath) ?? asString(input.path);
-      if (file) {
-        const hash = fingerprint(text);
-        if (!hash) return;
-        const key = identityKey(file);
-        const record = this.reads.get(key) ?? { path: file, reads: 0, versions: 0, identicalRepeats: 0, readChars: 0, firstTimestamp: iso, lastTimestamp: iso, labels: new Set<string>() };
-        if (hash && !record.labels.has(hash)) {
-          record.labels.add(hash);
-          record.versions++;
-        } else if (hash) {
-          record.identicalRepeats++;
-        }
-        record.reads++;
-        record.readChars = (record.readChars ?? 0) + text.length;
-        if (iso) record.lastTimestamp = iso;
-        this.reads.set(key, record);
-      }
+      if (file) this.absorbRead(file, input, text, iso);
     }
     if (event.tool === 'grep' || event.tool === 'glob') {
       const pattern = asString(input.pattern);
       if (pattern) {
         const searchPath = asString(input.path) ?? '';
-        const key = `${event.tool}|${pattern}|${identityKey(searchPath)}|${asString(input.include) ?? ''}`;
+        const include = asString(input.include);
+        const key = `${event.tool}|${pattern}|${identityKey(searchPath)}|${include ?? ''}`;
         const record = this.searches.get(key) ?? {
           tool: event.tool,
-          pattern,
-          searchPath,
+          pattern: redactAndClip(pattern),
+          searchPath: redactAndClip(searchPath),
           calls: 0,
-          ...(asString(input.include) ? { include: asString(input.include) } : {}),
+          ...(include ? { include: redactAndClip(include) } : {}),
         };
         record.calls++;
         this.searches.set(key, record);
       }
     }
+  }
+
+  private touchRead(key: string, file: string, iso: string | undefined) {
+    const record = this.reads.get(key) ?? { path: redactPath(file), reads: 0, versions: 0, identicalRepeats: 0, rangedReads: 0, readChars: 0, firstTimestamp: iso, lastTimestamp: iso, labels: new Set<string>(), seen: new Set<string>(), editEpoch: 0, rangedEpoch: -1 };
+    this.reads.set(key, record);
+    return record;
+  }
+
+  // Full reads are versions by content hash. Ranged reads (offset/limit) show part of a file, so
+  // they never add a version by content: ranged reads of one file count as one version until an
+  // edit to that file, which starts a new version. Every read counts toward reads and identical
+  // repeats, so repeated loads stay visible either way.
+  private absorbRead(file: string, input: JsonObject, text: string, iso: string | undefined): void {
+    const hash = fingerprint(text);
+    if (!hash) return;
+    const ranged = input.offset !== undefined || input.limit !== undefined;
+    const key = identityKey(file);
+    const record = this.touchRead(key, file, iso);
+    if (record.seen.has(hash)) record.identicalRepeats++;
+    record.seen.add(hash);
+    if (ranged) {
+      record.rangedReads = (record.rangedReads ?? 0) + 1;
+      if (record.rangedEpoch !== record.editEpoch) { record.versions++; record.rangedEpoch = record.editEpoch; }
+    } else if (!record.labels.has(hash)) {
+      record.labels.add(hash);
+      record.versions++;
+    }
+    record.reads++;
+    record.readChars = (record.readChars ?? 0) + text.length;
+    if (iso) record.lastTimestamp = iso;
   }
 
   summary(base: {
@@ -547,6 +422,7 @@ class SessionAccumulator {
         reads: record.reads,
         versions: record.versions,
         identicalRepeats: record.identicalRepeats,
+        rangedReads: record.rangedReads,
         readChars: record.readChars,
         firstTimestamp: record.firstTimestamp,
         lastTimestamp: record.lastTimestamp,
@@ -570,16 +446,76 @@ class SessionAccumulator {
       largeOutputs: large,
       largeOutputCount: this.largeOutputCount,
       largeOutputChars: this.largeOutputChars,
+      yieldedNothing: this.messages === 0 && this.parts === 0,
     };
   }
 }
 
-function absorbToolPartData(acc: SessionAccumulator, data: JsonObject, iso: string | undefined): void {
-  if (data.type !== 'tool') return;
-  const state = isObject(data.state) ? data.state : undefined;
-  const input = state && isObject(state.input) ? state.input : null;
-  const outputText = state && state.status === 'completed' ? (asString(state.output) ?? '') : '';
-  acc.absorbTool({ tool: asString(data.tool) ?? 'unknown', input, status: asString(state?.status) ?? 'unknown', outputText }, iso);
+// Part rows are read with SQLite's JSON functions, so each row yields only the fields the audit
+// uses: the tool output text is materialised for one row at a time, never for a whole session.
+// Every JSON function is guarded by json_valid, because SQLite raises on malformed JSON.
+const partColumns = (data: string): string => `
+  json_valid(${data}) AS valid,
+  CASE WHEN json_valid(${data}) THEN json_type(${data}) END AS kind,
+  CASE WHEN json_valid(${data}) THEN json_extract(${data}, '$.type') END AS ptype,
+  CASE WHEN json_valid(${data}) THEN json_extract(${data}, '$.tool') END AS tool,
+  CASE WHEN json_valid(${data}) THEN json_extract(${data}, '$.name') END AS name,
+  CASE WHEN json_valid(${data}) THEN json_extract(${data}, '$.state.status') END AS status,
+  CASE WHEN json_valid(${data}) AND json_type(${data}, '$.state.input') = 'object' THEN json_extract(${data}, '$.state.input') END AS input,
+  CASE WHEN json_valid(${data}) AND json_extract(${data}, '$.state.status') = 'completed' AND json_type(${data}, '$.state.output') = 'text' THEN json_extract(${data}, '$.state.output') END AS output,
+  CASE WHEN json_valid(${data}) AND json_extract(${data}, '$.state.status') = 'completed' AND json_type(${data}, '$.state.content') = 'array' THEN json_extract(${data}, '$.state.content') END AS content`;
+
+interface PartRow {
+  message_id: string | null;
+  time_created?: number | null;
+  valid: number | null;
+  kind: string | null;
+  ptype: unknown;
+  tool: unknown;
+  name: unknown;
+  status: unknown;
+  input: string | null;
+  output: string | null;
+  content: string | null;
+}
+
+const parseObjectText = (text: string | null): JsonObject | null => {
+  if (text === null) return null;
+  try {
+    const parsed: unknown = JSON.parse(text);
+    return isObject(parsed) ? parsed : null;
+  } catch {
+    return null;
+  }
+};
+
+// v2 tool output is an array of {type: "text", text} | {type: "file", ...}; only text counts as output.
+function v2ToolOutput(row: PartRow): string {
+  if (row.content !== null) {
+    const parsed: unknown = (() => { try { return JSON.parse(row.content); } catch { return undefined; } })();
+    if (Array.isArray(parsed)) {
+      return parsed
+        .filter((item): item is JsonObject => isObject(item) && item.type === 'text' && typeof item.text === 'string')
+        .map((item) => item.text as string)
+        .join('');
+    }
+  }
+  return row.output ?? '';
+}
+
+// Absorbs one part row already known to be a valid JSON object.
+function absorbPartRow(acc: SessionAccumulator, row: PartRow, iso: string | undefined, v2: boolean): void {
+  acc.parts++;
+  if (row.ptype !== 'tool') return;
+  acc.absorbTool(
+    {
+      tool: (v2 ? asString(row.name) ?? asString(row.tool) : asString(row.tool)) ?? 'unknown',
+      input: parseObjectText(row.input),
+      status: asString(row.status) ?? 'unknown',
+      outputText: v2 ? v2ToolOutput(row) : (row.output ?? ''),
+    },
+    iso,
+  );
 }
 
 function absorbV1Session(db: Db, sessionId: string, acc: SessionAccumulator): void {
@@ -603,18 +539,17 @@ function absorbV1Session(db: Db, sessionId: string, acc: SessionAccumulator): vo
     // steps into an invented total).
     if (data.role === 'assistant') acc.addUsage(modelLabel(asString(data.providerID), asString(data.modelID)), data.tokens);
   }
-  const parts = db
-    .prepare('SELECT message_id, time_created, data FROM part WHERE session_id = ? ORDER BY message_id, id')
-    .all(sessionId) as JsonObject[];
-  for (const row of parts) {
-    const data = parseJson(row.data);
-    if (!data) {
+  const rows = db
+    .prepare(`SELECT message_id, time_created, ${partColumns('data')} FROM part WHERE session_id = ? ORDER BY message_id, id`)
+    .iterate(sessionId) as IterableIterator<PartRow>;
+  for (const row of rows) {
+    if (!row.valid || row.kind !== 'object') {
       acc.malformedRows++;
       continue;
     }
-    acc.parts++;
-    acc.noteTime(isoTime(row.time_created));
-    absorbToolPartData(acc, data, isoTime(row.time_created));
+    const iso = isoTime(row.time_created);
+    acc.noteTime(iso);
+    absorbPartRow(acc, row, iso, false);
   }
 }
 
@@ -622,19 +557,9 @@ function absorbV2Session(db: Db, sessionId: string, detected: DetectedSchema, ac
   const messages = db
     .prepare('SELECT id, type, seq, time_created, data FROM session_message WHERE session_id = ? ORDER BY seq, time_created, id')
     .all(sessionId) as JsonObject[];
-  const partRowsByMessage = new Map<string, JsonObject[]>();
-  if (detected.hasSessionPart) {
-    const partRows = db
-      .prepare('SELECT message_id, ordinal, type, data FROM session_part WHERE session_id = ? ORDER BY message_id, ordinal')
-      .all(sessionId) as JsonObject[];
-    for (const row of partRows) {
-      const messageId = asString(row.message_id);
-      if (!messageId) continue;
-      const list = partRowsByMessage.get(messageId) ?? [];
-      list.push(row);
-      partRowsByMessage.set(messageId, list);
-    }
-  }
+  // Message timestamps by id, plus the inline content of messages that may need the legacy path.
+  const isoById = new Map<string, string | undefined>();
+  const inline: { messageId: string | undefined; iso: string | undefined; content: unknown[] }[] = [];
   for (const row of messages) {
     const data = parseJson(row.data);
     if (!data) {
@@ -644,6 +569,8 @@ function absorbV2Session(db: Db, sessionId: string, detected: DetectedSchema, ac
     acc.messages++;
     const iso = isoTime(row.time_created);
     acc.noteTime(iso);
+    const messageId = asString(row.id);
+    if (messageId) isoById.set(messageId, iso);
     const type = asString(row.type) ?? asString(data.type);
     if (type === 'assistant') {
       // Assistant messages only: compaction messages carry their own token
@@ -651,43 +578,49 @@ function absorbV2Session(db: Db, sessionId: string, detected: DetectedSchema, ac
       const model = isObject(data.model) ? data.model : undefined;
       acc.addUsage(modelLabel(asString(model?.providerID), asString(model?.id) ?? asString(model?.modelID)), data.tokens);
     }
-    const messageId = asString(row.id);
-    const partRows = messageId ? partRowsByMessage.get(messageId) : undefined;
-    if (partRows && partRows.length) {
-      for (const partRow of partRows) {
-        const partData = parseJson(partRow.data);
-        if (!partData) {
-          acc.malformedRows++;
-          continue;
-        }
-        acc.parts++;
-        if (partData.type === 'tool') {
-          const state = isObject(partData.state) ? partData.state : undefined;
-          const input = state && isObject(state.input) ? state.input : null;
-          const outputText = state && state.status === 'completed' ? v2OutputText(state) : '';
-          acc.absorbTool(
-            { tool: asString(partData.name) ?? asString(partData.tool) ?? 'unknown', input, status: asString(state?.status) ?? 'unknown', outputText },
-            iso,
-          );
-        }
+    if (Array.isArray(data.content)) inline.push({ messageId, iso, content: data.content });
+  }
+  // Part rows are streamed in message order, so the same tool event carries the same timestamp and
+  // read order as the message walk. A message with part rows uses them; only a message without any
+  // uses its inline content (older rows).
+  const withParts = new Set<string>();
+  if (detected.hasSessionPart) {
+    const rows = db
+      .prepare(`SELECT sp.message_id AS message_id, ${partColumns('sp.data')} FROM session_part sp JOIN session_message sm ON sm.id = sp.message_id WHERE sp.session_id = ? ORDER BY sm.seq, sm.time_created, sm.id, sp.ordinal`)
+      .iterate(sessionId) as IterableIterator<PartRow>;
+    for (const row of rows) {
+      const messageId = asString(row.message_id);
+      if (!messageId || !isoById.has(messageId)) continue; // parts of unreadable messages are not observed
+      withParts.add(messageId);
+      if (!row.valid || row.kind !== 'object') {
+        acc.malformedRows++;
+        continue;
       }
-    } else if (Array.isArray(data.content)) {
-      // Older v2 rows may inline assistant content instead of session_part rows.
-      for (const item of data.content) {
-        if (!isObject(item)) continue;
-        acc.parts++;
-        if (item.type === 'tool') {
-          const state = isObject(item.state) ? item.state : undefined;
-          const input = state && isObject(state.input) ? state.input : null;
-          const outputText = state && state.status === 'completed' ? v2OutputText(state) : '';
-          acc.absorbTool(
-            { tool: asString(item.name) ?? asString(item.tool) ?? 'unknown', input, status: asString(state?.status) ?? 'unknown', outputText },
-            iso,
-          );
-        }
-      }
+      absorbPartRow(acc, row, isoById.get(messageId), true);
     }
   }
+  for (const entry of inline) {
+    if (entry.messageId && withParts.has(entry.messageId)) continue;
+    for (const item of entry.content) {
+      if (!isObject(item)) continue;
+      acc.parts++;
+      if (item.type !== 'tool') continue;
+      const state = isObject(item.state) ? item.state : undefined;
+      const input = state && isObject(state.input) ? state.input : null;
+      const outputText = state && state.status === 'completed' ? v2OutputText(state) : '';
+      acc.absorbTool(
+        { tool: asString(item.name) ?? asString(item.tool) ?? 'unknown', input, status: asString(state?.status) ?? 'unknown', outputText },
+        entry.iso,
+      );
+    }
+  }
+}
+
+// Each session is read with the schema that actually holds its rows, not the one the database
+// reports overall: a v1-only session in a migrated database that also has v2 tables is still read.
+// Where both schemas hold rows for a session (mid-migration), v2 is canonical.
+function sessionHasRows(db: Db, table: 'session_message' | 'message', sessionId: string): boolean {
+  return db.prepare(`SELECT 1 FROM ${table} WHERE session_id = ? LIMIT 1`).get(sessionId) !== undefined;
 }
 
 function readSessionWithDb(
@@ -699,10 +632,13 @@ function readSessionWithDb(
 ): OpenCodeSessionSummary {
   const acc = new SessionAccumulator();
   acc.seedTimes(session.startedAt, session.endedAt);
-  // During migration both tables can contain the same session; v2 is canonical.
-  if (detected.hasV2) absorbV2Session(db, session.id, detected, acc);
-  else absorbV1Session(db, session.id, acc);
-  return acc.summary({ sessionId: session.id, project: session.project, database: databasePath, bytes, schema: detected.schema });
+  const useV2 = detected.hasV2 && sessionHasRows(db, 'session_message', session.id);
+  const useV1 = !useV2 && detected.hasV1 && sessionHasRows(db, 'message', session.id);
+  if (useV2) absorbV2Session(db, session.id, detected, acc);
+  else if (useV1) absorbV1Session(db, session.id, acc);
+  const schema: OpenCodeSchema = useV2 ? 'v2' : useV1 ? 'v1' : detected.schema;
+  // The project is a directory path: redacted like every other text field the report carries.
+  return acc.summary({ sessionId: session.id, project: redactPath(session.project), database: databasePath, bytes, schema });
 }
 
 // ---------------------------------------------------------------------------
@@ -712,7 +648,7 @@ function readSessionWithDb(
 // ---------------------------------------------------------------------------
 
 export async function listOpenCodeSessions(databasePath: string): Promise<OpenCodeSessionInfo[]> {
-  const { db, bytes, close, verify } = await openReadOnly(databasePath);
+  const { db, bytes, close, verify } = await openReadOnlySqlite(databasePath, 'OpenCode', 'Either OpenCode has not run here, its database lives somewhere else (XDG_DATA_HOME / OPENCODE_DB), or it uses a release-channel database (opencode-<channel>.db) that this reader does not discover.');
   try {
     const detected = detectSchema(db, databasePath);
     const sessions = listSessionRows(db, detected).map((session) => ({
@@ -735,7 +671,7 @@ export async function listOpenCodeSessions(databasePath: string): Promise<OpenCo
 }
 
 export async function readOpenCodeSession(databasePath: string, sessionId: string): Promise<OpenCodeSessionSummary> {
-  const { db, bytes, close, verify } = await openReadOnly(databasePath);
+  const { db, bytes, close, verify } = await openReadOnlySqlite(databasePath, 'OpenCode', 'Either OpenCode has not run here, its database lives somewhere else (XDG_DATA_HOME / OPENCODE_DB), or it uses a release-channel database (opencode-<channel>.db) that this reader does not discover.');
   try {
     const detected = detectSchema(db, databasePath);
     const session = listSessionRows(db, detected).find((row) => row.id === sessionId);
@@ -771,7 +707,7 @@ export interface OpenCodeDatabaseSummary {
 }
 
 export const OPENCODE_LIMITATIONS: string[] = [
-  'Read-only with a backed-up snapshot: without sidecars, the database is opened immutable read-only. With a live journal/WAL sidecar, a consistent point-in-time snapshot (including committed WAL content) is taken with SQLite\'s online backup API into a private temporary directory and opened read-only instead. The main database and WAL are never changed, checkpointed or deleted; SQLite may create or update transient reader marks in the source -shm file. Source changes after the backup do not invalidate the snapshot. The backup needs temporary space up to the database size and stops after five minutes; if it cannot finish, the audit fails rather than reporting stale data as fresh.',
+  'Read-only with a backed-up snapshot: without sidecars, the database is opened read-only. With a live journal/WAL sidecar, a consistent point-in-time snapshot (including committed WAL content) is taken with SQLite\'s online backup API into a private temporary directory and opened read-only instead. The main database and WAL are never changed, checkpointed or deleted; SQLite may create or update transient reader marks in the source -shm file. Source changes after the backup do not invalidate the snapshot. The backup needs temporary space up to the database size and stops after five minutes; if it cannot finish, the audit fails rather than reporting stale data as fresh.',
   'OpenCode storage is not a documented stable API; a host version change can change table or JSON shapes, and unknown shapes degrade to fewer observations instead of a false report.',
   'Only opencode.db (or an explicit OPENCODE_DB override) is read. Release-channel databases (opencode-<channel>.db) and the frozen pre-SQLite flat-file layout are not read.',
   'Token counts are provider-reported per assistant message, summed verbatim. They say nothing measured about subscription quota or cost, and this reader never converts them into either; it does not even select cost columns. In v1, upstream overwrites a multi-step message\'s tokens on each step-finish, so output/reasoning for multi-step messages can be undercounted; v2 compaction-message tokens are excluded from assistant usage.',
@@ -780,18 +716,12 @@ export const OPENCODE_LIMITATIONS: string[] = [
 ];
 
 export async function readOpenCodeDatabase(databasePath: string, options: { project?: string; sessionId?: string; maxSessions?: number } = {}): Promise<OpenCodeDatabaseSummary> {
-  const { db, bytes, close, verify } = await openReadOnly(databasePath);
+  const { db, bytes, close, verify } = await openReadOnlySqlite(databasePath, 'OpenCode', 'Either OpenCode has not run here, its database lives somewhere else (XDG_DATA_HOME / OPENCODE_DB), or it uses a release-channel database (opencode-<channel>.db) that this reader does not discover.');
   try {
     const detected = detectSchema(db, databasePath);
     const allListed = listSessionRows(db, detected);
     let projects = [...new Set(allListed.map((session) => session.project))];
-    if (options.project) {
-      const wanted = projectKey(options.project);
-      const exact = projects.filter((project) => projectKey(project) === wanted);
-      projects = exact.length ? exact : projects.filter((project) => projectKey(project).endsWith(`/${wanted.replace(/^\/+/, '')}`));
-      if (projects.length > 1) throw new DataError(`Project "${options.project}" is ambiguous: it matches ${projects.join(', ')}. Pass the full project directory.`);
-      if (!projects.length) throw new DataError(`No OpenCode project directory matches "${options.project}". Available project directories: ${[...new Set(allListed.map((session) => session.project))].join(', ') || 'none'}`);
-    }
+    if (options.project) projects = selectProjects(projects.map((project) => ({ project })), options.project, 'OpenCode', true).map((entry) => entry.project);
     const selectedProjects = new Set(projects);
     const projectSessions = allListed.filter((session) => selectedProjects.has(session.project));
     const listed = options.sessionId === undefined
@@ -827,6 +757,8 @@ export async function readOpenCodeDatabase(databasePath: string, options: { proj
     if (listed.length > selected.length) limitations.push(`${listed.length - selected.length} matching session(s) beyond the ${maxSessions}-session cap were not read.`);
     if (skipped.length) limitations.push(`${skipped.length} session(s) could not be read and are excluded as unknown: ${skipped.map((entry) => `${entry.session} (${entry.reason})`).join('; ')}`);
     if (malformedRows) limitations.push(`${malformedRows} message/part row(s) were unparseable and excluded from observations.`);
+    const empty = sessions.filter((session) => session.yieldedNothing);
+    if (empty.length) limitations.push(`${empty.length} session(s) had no message or part rows in the v1 or v2 schema, so their usage and tool observations are unknown, not zero: ${empty.map((session) => session.sessionId).join(', ')}`);
     verify();
     return {
       database: databasePath,

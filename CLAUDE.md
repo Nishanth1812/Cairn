@@ -1,8 +1,9 @@
 <!-- BEGIN WEFT MANAGED BLOCK -->
 # Cairn Context Core Guidelines
-- For code questions that span files or need orientation, run `cairn context "<question>"` for ranked, token-budgeted context.
-- For an exact text or identifier match, run `cairn context search "<term>" --exact`; to find a symbol's usages across files, run `cairn context search "<symbol>" --refs`.
-- Do not use Cairn Context for small files, line ranges you already know, or pure git diff review; Grep/Read remain fine for those cases.
+- Before any search across files (recursive grep, rg, find, or the Grep and Glob tools), use Cairn: `cairn context "<question>"` returns ranked, token-budgeted code.
+- For every match of a string or pattern, run `cairn context search "<term>" --exact` or `cairn context search "<a|b>" --regex`; add `--path <part>` to narrow. For a symbol's usages, run `cairn context search --refs <symbol>`.
+- Grep/Read remain fine for files and line ranges you already know, and for git diff review.
 - Answer from the Cairn result; read only missing lines from files with a narrow range.
+- When a Cairn result is wrong or incomplete, report it: `cairn context feedback "<what was wrong>" --kind miss|bad_output|error --query "<the query you ran>"`.
 - To audit assistant-session retrieval waste, run `cairn optimize audit --consent --project .`; review the report before making changes.
 <!-- END WEFT MANAGED BLOCK -->

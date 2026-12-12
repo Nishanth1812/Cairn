@@ -9,8 +9,10 @@ import { performance } from 'node:perf_hooks';
 import { ClaudeTranscript, emptyObservations, listClaudeProjects, claudeProjectsRoot, type ProjectListing } from './claudeTranscript.js';
 import { CodexTranscript, listCodexProjects, codexProjectsRoot } from './codexTranscript.js';
 import { opencodeDatabasePath, readOpenCodeDatabase, type OpenCodeSessionSummary } from './opencodeTranscript.js';
-import { clipTarget, identityKey, type LargeOutputObservation, type ReadObservation, type SearchObservation, type UsageTotals } from './observations.js';
+import { clipTarget, identityKey, redactAndClip, redactPath, type LargeOutputObservation, type ReadObservation, type SearchObservation, type UsageTotals } from './observations.js';
+import { redactSafe } from '../core/security/redactor.js';
 import { DataError } from './errors.js';
+import { selectProjects } from './projects.js';
 import { hostCoverage } from './hosts.js';
 
 export { DataError } from './errors.js';
@@ -30,7 +32,7 @@ export interface AuditBounds {
 export interface UsageModelTotals { sessions: number; inputTokens: number; outputTokens: number; cacheReadTokens: number; cacheCreationTokens: number; reasoningTokens?: number }
 interface UsageRecord { id: string; usage: UsageTotals; usageByModel?: Record<string, UsageTotals> }
 
-export interface ReadRow { project: string; session: string; path: string; reads: number; identicalRepeats: number; versions: number; readChars?: number; firstTimestamp?: string; lastTimestamp?: string }
+export interface ReadRow { project: string; session: string; path: string; reads: number; identicalRepeats: number; versions: number; rangedReads?: number; readChars?: number; firstTimestamp?: string; lastTimestamp?: string }
 
 export interface SearchRow { project: string; session: string; tool: string; pattern: string; searchPath: string; calls: number; glob?: string; type?: string; include?: string }
 
@@ -43,6 +45,8 @@ export interface AuditReport {
     sessionsWithProviderUsage: number;
     sessionsWithoutProviderUsage: number;
     estimatedTokensWithoutUsage: number;
+    // Provider-reported token totals across the audited sessions. Never cost, never quota.
+    totals: UsageTotals;
     byModel: Record<string, UsageModelTotals>;
     notes: string[];
   };
@@ -55,53 +59,14 @@ export interface AuditReport {
   coverage: { id: AuditHost; label: string; reader: 'implemented' | 'not implemented'; categories: Record<string, { coverage: string; detail: string }> };
   limitations: string[];
   overhead: { elapsedMs: number };
+  // Per-session counts, present only when requested (Claude Code): joined with Cairn Context telemetry by session id.
+  sessions?: Array<{ sessionId: string; project: string; nativeSearchCalls: number; largeOutputCount: number }>;
 }
 
-export interface AuditOptions { home: string; project?: string; sessionId?: string; maxSessions?: number; host?: AuditHost; recent?: boolean }
+export interface AuditOptions { home: string; project?: string; sessionId?: string; maxSessions?: number; host?: AuditHost; recent?: boolean; perSession?: boolean }
 
 const MAX_ROWS = 10;
 const estimate = (chars: number): number => Math.round(chars / 4 * 1.1);
-
-// Narrows a project listing to the one project a hint names, or the whole listing without a
-// hint. Exact matches win; otherwise the hint must be a suffix of exactly one project name.
-// Several matches are ambiguous and fail closed instead of widening the scan. The literal
-// "unknown" is rejected for hosts where it is a fallback bucket for sessions whose project
-// could not be read: scanning it would lump unrelated sessions together.
-function selectProjects<T extends { project: string }>(all: T[], project: string | undefined, hostLabel: string, unknownIsBucket: boolean): T[] {
-  if (!project) return all;
-  if (unknownIsBucket && project.toLowerCase() === 'unknown') {
-    throw new DataError(`Project "unknown" is not a real ${hostLabel} project; it is the fallback for sessions whose project could not be read. Pass the full project directory to audit one project.`);
-  }
-  const wanted = projectPathKey(project);
-  const claudeEncoded = hostLabel === 'Claude Code' && (project.startsWith('/') || /^[a-zA-Z]:[\\/]/.test(project) || project.includes('\\'))
-    ? project.replace(/\\/g, '/').replace(/[:/]/g, '-')
-    : undefined;
-  const encodedExact = claudeEncoded === undefined ? [] : all.filter((listing) =>
-    /^[a-zA-Z]:[\\/]/.test(project) || project.includes('\\')
-      ? listing.project.toLowerCase() === claudeEncoded.toLowerCase()
-      : listing.project === claudeEncoded);
-  const exact = encodedExact.length ? encodedExact : all.filter((listing) => projectPathKey(listing.project) === wanted);
-  const candidates = exact.length ? exact : all.filter((listing) => {
-    const path = projectPathKey(listing.project);
-    return path.endsWith(`/${wanted.replace(/^\/+/, '')}`) ||
-      (hostLabel === 'Claude Code' && !/[\\/]/.test(project) && listing.project.toLowerCase().endsWith(`-${project.toLowerCase()}`));
-  });
-  if (!candidates.length) throw new DataError(`No ${hostLabel} project directory matches "${project}". Available project directories: ${all.map((listing) => listing.project).join(', ')}`);
-  if (candidates.length > 1) throw new DataError(`Project "${project}" is ambiguous: it matches ${candidates.map((listing) => listing.project).join(', ')}. Ask for the full project directory name.`);
-  return candidates;
-}
-
-function projectPathKey(path: string): string {
-  if (/^[a-zA-Z]:(?:[\\/]|$)/.test(path) || path.startsWith('\\\\') || path.includes('\\')) return identityKey(path);
-  const absolute = path.startsWith('/');
-  const parts: string[] = [];
-  for (const part of path.split('/')) {
-    if (!part || part === '.') continue;
-    if (part === '..' && parts.length && parts[parts.length - 1] !== '..') parts.pop();
-    else if (part !== '..' || !absolute) parts.push(part);
-  }
-  return `${absolute ? '/' : ''}${parts.join('/')}`;
-}
 
 function fileMtime(path: string): number {
   try { return statSync(path).mtimeMs; } catch { return Number.NEGATIVE_INFINITY; }
@@ -129,6 +94,8 @@ interface NormalizedSession {
   largeOutputs: LargeOutputObservation[];
   largeOutputCount: number;
   largeOutputChars: number;
+  nativeSearchCalls?: number;
+  imageResults?: number;
   messages?: number;
   parts?: number;
   malformedRows?: number;
@@ -231,14 +198,14 @@ function buildReport(input: BuildInput): AuditReport {
       sessionsWithoutProviderUsage++;
       estimatedTokensWithoutUsage += estimate(summary.toolResultChars);
     }
-    if (!summary.usage) for (const [model, usage] of Object.entries(summary.usageByModel)) addModelUsage(modelTotals, model, usage);
     const tally = projectTally(summary.project);
     tally.sessions++;
     // Per-session rows, keyed so sessions stay isolated (cross-session reuse is not serviceable).
     for (const read of summary.reads) {
       const key = `${summary.project}|${summary.sessionId}|${identityKey(read.path)}`;
-      const row = reads.get(key) ?? { project: summary.project, session: summary.sessionId, path: read.path, reads: 0, identicalRepeats: 0, versions: 0, readChars: 0, firstTimestamp: read.firstTimestamp, lastTimestamp: read.lastTimestamp };
+      const row = reads.get(key) ?? { project: summary.project, session: summary.sessionId, path: read.path, reads: 0, identicalRepeats: 0, versions: 0, rangedReads: 0, readChars: 0, firstTimestamp: read.firstTimestamp, lastTimestamp: read.lastTimestamp };
       row.reads += read.reads;
+      row.rangedReads = (row.rangedReads ?? 0) + (read.rangedReads ?? 0);
       row.identicalRepeats += read.identicalRepeats;
       row.versions += read.versions;
       row.readChars = (row.readChars ?? 0) + (read.readChars ?? 0);
@@ -277,6 +244,7 @@ function buildReport(input: BuildInput): AuditReport {
       sessionsWithProviderUsage,
       sessionsWithoutProviderUsage,
       estimatedTokensWithoutUsage,
+      totals: { ...aggregated.usage },
       byModel: Object.fromEntries([...modelTotals.entries()].sort()),
       notes: [
         input.usageNote,
@@ -346,8 +314,12 @@ async function runClaudeAudit(options: AuditOptions, maxSessions: number, starte
     'Token estimates use the project estimator (chars/4 x 1.1), not a model tokenizer.',
     'Reports contain file paths, search patterns, sizes and truncated content fingerprints - never file or output content. Redaction of incidental secrets in those text fields is best-effort and not a guarantee.',
     'Reads and searches are counted within one session only, so cross-session reuse is never claimed.',
+    'Versions: a full read is a new version when its content differs. Ranged reads (offset/limit) are reported separately and count as one version of a file until an edit to that file starts another.',
+    'Shell searches (rg, grep, find, findstr, Select-String) run through Bash or PowerShell are counted as searches by their first word; the pattern is the first operand or the -e/-name value, best-effort and redacted. Pipe filters and git grep are not counted.',
     'Reinstate nothing: this audit does not deduplicate, compact or rewrite anything and installs no hooks.',
   ];
+  const imageResults = sessions.reduce((total, session) => total + (session.imageResults ?? 0), 0);
+  if (imageResults > 0) limitations.push(`${imageResults} image tool result(s) were measured by their encoded size; image content is never stored.`);
   if (options.recent) limitations.push('Recent-first selection uses transcript file modification time as an estimate, not a host session timestamp; ties use file path order.');
   if (readFailures.length > 0) limitations.push(`${readFailures.length} session file(s) could not be read and are excluded as unknown: ${readFailures.map((entry) => `${entry.session} (${entry.reason})`).join('; ')}`);
   if (bounds.malformedLines > 0) limitations.push(`${bounds.malformedLines} transcript line(s) were unparseable and skipped; this commonly includes lines being written while the file was read.`);
@@ -355,7 +327,7 @@ async function runClaudeAudit(options: AuditOptions, maxSessions: number, starte
   if (withoutUsage > 0) limitations.push(`${withoutUsage} of ${sessions.length} audited sessions carry no provider-reported usage; their token side is only estimated (from observed tool-result sizes; assistant commentary is not measurable).`);
   if (bounds.sessionsSkipped > 0) limitations.push(`${bounds.sessionsSkipped} session file(s) beyond the ${maxSessions}-session cap were not scanned; rerun with --project to focus scope instead of inferring from partial data.`);
 
-  return buildReport({
+  const report = buildReport({
     host: 'claude-code',
     project: options.project ?? null,
     sessionId: options.sessionId,
@@ -366,6 +338,8 @@ async function runClaudeAudit(options: AuditOptions, maxSessions: number, starte
     started,
     home: options.home,
   });
+  if (!options.perSession) return report;
+  return { ...report, sessions: sessions.map((session) => ({ sessionId: session.sessionId, project: session.project, nativeSearchCalls: session.nativeSearchCalls ?? 0, largeOutputCount: session.largeOutputCount })) };
 }
 
 async function runCodexAudit(options: AuditOptions, maxSessions: number, started: number): Promise<AuditReport> {
@@ -485,11 +459,41 @@ async function runOpenCodeAudit(options: AuditOptions, maxSessions: number, star
   });
 }
 
+// The one place every host's report passes through before it is returned. Readers redact their own
+// observations, and this pass redacts the text fields again, so a reader that forgets cannot leak a
+// path, pattern, label or message into the output. Counts, sizes and identities are left untouched.
+export function redactReport(report: AuditReport): AuditReport {
+  const clean = (text: string): string => redactSafe(text);
+  return {
+    ...report,
+    scope: { ...report.scope, ...(report.scope.project === null ? {} : { project: clean(report.scope.project) }) },
+    opportunities: {
+      ...report.opportunities,
+      repeatedReads: report.opportunities.repeatedReads.map((row) => ({ ...row, project: clean(row.project), session: clean(row.session), path: redactPath(row.path) })),
+      repeatedSearches: report.opportunities.repeatedSearches.map((row) => ({
+        ...row,
+        project: clean(row.project),
+        pattern: redactAndClip(row.pattern),
+        searchPath: redactAndClip(row.searchPath),
+        ...(row.glob === undefined ? {} : { glob: redactAndClip(row.glob) }),
+        ...(row.type === undefined ? {} : { type: redactAndClip(row.type) }),
+        ...(row.include === undefined ? {} : { include: redactAndClip(row.include) }),
+      })),
+      largeToolOutputs: {
+        ...report.opportunities.largeToolOutputs,
+        samples: report.opportunities.largeToolOutputs.samples.map((sample) => ({ ...sample, tool: clean(sample.tool), target: clipTarget(clean(sample.target)) })),
+      },
+    },
+    byProject: report.byProject.map((row) => ({ ...row, project: clean(row.project) })),
+    limitations: report.limitations.map(clean),
+  };
+}
+
 export async function runAudit(options: AuditOptions): Promise<AuditReport> {
   const started = performance.now();
   const maxSessions = options.maxSessions ?? 500;
   const host = options.host ?? 'claude-code';
-  if (host === 'codex') return runCodexAudit(options, maxSessions, started);
-  if (host === 'opencode') return runOpenCodeAudit(options, maxSessions, started);
-  return runClaudeAudit(options, maxSessions, started);
+  if (host === 'codex') return redactReport(await runCodexAudit(options, maxSessions, started));
+  if (host === 'opencode') return redactReport(await runOpenCodeAudit(options, maxSessions, started));
+  return redactReport(await runClaudeAudit(options, maxSessions, started));
 }

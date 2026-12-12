@@ -1,3 +1,5 @@
+> Historical plan: paths used the former waymark/ layout; current code lives in src/cairn/.
+
 # Cairn Parallel Detailed Plan
 
 **Decision:** Defer a standalone coordinator. First use the parallel features already provided by the assistants; build a cross-assistant aid only for a measured gap. Follow the [shared roadmap](2026-11-05-cairn-roadmap.md).

@@ -1,24 +1,50 @@
 import Database from 'better-sqlite3';
 import { existsSync, mkdirSync } from 'node:fs';
 import { rename } from 'node:fs/promises';
-import { homedir } from 'node:os';
 import { join } from 'node:path';
+import { getUserPaths } from '../config/paths.js';
 
-function defaultStateDir(): string {
-  if (process.env.LOCALAPPDATA) return join(process.env.LOCALAPPDATA, 'Weft', 'state');
-  if (process.platform === 'darwin') return join(homedir(), 'Library', 'Application Support', 'Weft', 'state');
-  return join(process.env.XDG_STATE_HOME ?? join(homedir(), '.local', 'state'), 'Weft');
+// The CLI waits up to 5 s for the write lock (an indexer may hold it). A hook must not: it runs in the middle of a
+// Claude Code turn and degrades to "skip and log" on SQLITE_BUSY instead.
+export const CLI_BUSY_TIMEOUT_MS = 5000;
+export const HOOK_BUSY_TIMEOUT_MS = 250;
+const WAIT_BUF = new Int32Array(new SharedArrayBuffer(4));
+
+function enableWal(db: Database.Database, busyTimeoutMs: number): void {
+  // SQLite can return SQLITE_BUSY immediately (ignoring busy_timeout) when two openers race switching a fresh DB to WAL.
+  const deadline = Date.now() + busyTimeoutMs;
+  for (;;) {
+    try {
+      if (db.pragma('journal_mode', { simple: true }) !== 'wal') db.pragma('journal_mode = WAL');
+      return;
+    } catch (error) {
+      if ((error as { code?: string }).code !== 'SQLITE_BUSY' || Date.now() >= deadline) throw error;
+      Atomics.wait(WAIT_BUF, 0, 0, 15);
+    }
+  }
 }
 
-export function openDatabase(stateDir: string = defaultStateDir()): Database.Database {
+export interface OpenDatabaseOptions {
+  busyTimeoutMs?: number;
+  /** Read-only opens never write pragmas or migrate; the file must already exist. */
+  readonly?: boolean;
+}
+
+export function openDatabase(stateDir: string = getUserPaths().state, options: OpenDatabaseOptions = {}): Database.Database {
   const path = stateDir === ':memory:' ? stateDir : join(stateDir, 'weft.db');
+  const busyTimeoutMs = options.busyTimeoutMs ?? CLI_BUSY_TIMEOUT_MS;
+  if (options.readonly) {
+    const db = new Database(path, { readonly: true, fileMustExist: true });
+    try { db.pragma(`busy_timeout = ${busyTimeoutMs}`); return db; }
+    catch (error) { db.close(); throw error; }
+  }
   if (path !== ':memory:') mkdirSync(stateDir, { recursive: true });
   const db = new Database(path);
   try {
+    db.pragma(`busy_timeout = ${busyTimeoutMs}`);
     db.pragma('foreign_keys = ON');
-    db.pragma('journal_mode = WAL');
+    if (path !== ':memory:') enableWal(db, busyTimeoutMs);
     db.pragma('synchronous = NORMAL');
-    db.pragma('busy_timeout = 5000');
     return db;
   } catch (error) {
     db.close();

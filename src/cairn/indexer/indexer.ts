@@ -1,6 +1,6 @@
 import type Database from 'better-sqlite3';
 import { randomUUID } from 'node:crypto';
-import { readFile, rm, stat } from 'node:fs/promises';
+import { link, readFile, rename, rm, stat, writeFile } from 'node:fs/promises';
 import { writeFileSync } from 'node:fs';
 import { createHash } from 'node:crypto';
 import { dirname } from 'node:path';
@@ -40,41 +40,100 @@ export async function indexRepository(
   return withIndexLock(db, repoId, () => indexRepositoryLocked(db, repoId, repoRoot, options));
 }
 
+/** A lock whose holder has not re-stamped it for this long is presumed dead (hung, or its pid was reused by another process). */
+const LOCK_STALE_MS = 15 * 60_000;
+/** How often a live holder re-stamps its lock. Stamps are skipped while the event loop is blocked by a synchronous write. */
+const LOCK_STAMP_MS = 30_000;
+
+export function indexLockPath(dbName: string, repoId: string): string {
+  return `${dbName}.${createHash('sha1').update(repoId).digest('hex')}.index.lock`;
+}
+export function backgroundLockPath(dbName: string, repoId: string): string {
+  return `${dbName}.${createHash('sha1').update(repoId).digest('hex')}.background.lock`;
+}
+
+interface LockRecord { pid?: number; at?: number; token?: string }
+
+async function readLock(path: string): Promise<LockRecord | undefined> {
+  try { return JSON.parse(await readFile(path, 'utf8')) as LockRecord; } catch { return undefined; }
+}
+
+/**
+ * Remove a lock only when `shouldRemove` approves the content it holds. The lock is first renamed to a private name, which
+ * only one remover can win, so a lock another process creates in the meantime is never deleted by mistake. A claimed lock
+ * that does not qualify goes back to its path if nobody has taken the path since. Never throws.
+ */
+async function removeLockWhen(lockPath: string, shouldRemove: (held: LockRecord | undefined, claimPath: string) => Promise<boolean>): Promise<void> {
+  const claim = `${lockPath}.${randomUUID()}.claim`;
+  try { await rename(lockPath, claim); } catch { return; } // already gone, or another remover claimed it first
+  try {
+    if (await shouldRemove(await readLock(claim), claim)) return;
+    await link(claim, lockPath).catch(() => undefined);
+  } catch { /* best effort: a lock that cannot be inspected is left for its holder or the stale rule */ }
+  finally { await rm(claim, { force: true }).catch(() => undefined); }
+}
+
+/** Remove this process's background-worker marker once the worker is done. Called from `finally`, so it never throws. */
+async function removeOwnBackgroundLock(dbName: string, repoId: string): Promise<void> {
+  await removeLockWhen(backgroundLockPath(dbName, repoId), async (held) => held?.pid === process.pid);
+}
+
+/** Remove a background-worker marker whose process has exited (the worker is gone and cannot clean up after itself). */
+export async function clearDeadBackgroundLock(dbName: string, repoId: string, isAlive: (pid: number) => boolean): Promise<void> {
+  await removeLockWhen(backgroundLockPath(dbName, repoId), async (held) => held?.pid === undefined || !isAlive(held.pid));
+}
+
+async function stampLock(lockPath: string, token: string): Promise<void> {
+  if ((await readLock(lockPath))?.token !== token) return;
+  const next = `${lockPath}.${token}.stamp`;
+  await writeFile(next, JSON.stringify({ pid: process.pid, at: Date.now(), token }));
+  await rename(next, lockPath).catch(() => rm(next, { force: true }));
+}
+
 /** Serialize all writes to a repository's active index across processes. */
 export async function withIndexLock<T>(db: Database.Database, repoId: string, action: () => Promise<T> | T, waitMs = 30_000): Promise<T> {
   // An in-memory database cannot be shared with another process, so it needs no cross-process lock.
   if (db.name === ':memory:') return action();
-  const lockPath = `${db.name}.${createHash('sha1').update(repoId).digest('hex')}.index.lock`;
+  const lockPath = indexLockPath(db.name, repoId);
   const started = Date.now();
   const token = randomUUID();
-  const read = async () => { try { return JSON.parse(await readFile(lockPath, 'utf8')) as { pid?: number; at?: number; token?: string }; } catch { return undefined; } };
-  // Remove a lock only while it still holds the content we judged stale, so a lock another process just created survives.
-  const removeIf = async (expected: string | undefined) => { if ((await read())?.token === expected) await rm(lockPath, { force: true }); };
   let acquired = false;
   while (!acquired) {
     try {
+      // 'wx' creates the file only if nothing holds the path, so two creators cannot both acquire.
       writeFileSync(lockPath, JSON.stringify({ pid: process.pid, at: Date.now(), token }), { flag: 'wx' });
       acquired = true;
     } catch (error) {
-      if (isStorageError(error)) { await rm(lockPath, { force: true }).catch(() => undefined); throw storageFailure(dirname(db.name), error, 64 * 1024 * 1024); }
+      if (isStorageError(error)) {
+        // Remove only a partial lock this attempt may have left (unreadable); a readable one belongs to another process.
+        await removeLockWhen(lockPath, async (held) => held === undefined);
+        throw storageFailure(dirname(db.name), error, 64 * 1024 * 1024);
+      }
       if ((error as NodeJS.ErrnoException).code !== 'EEXIST') throw error;
-      const lock = await read();
+      const lock = await readLock(lockPath);
       if (!lock) { // Unreadable: either still being written or damaged. Only a damaged one older than 5 s is removed.
         const age = await stat(lockPath).then(info => Date.now() - info.mtimeMs, () => 0);
-        if (age > 5_000) await rm(lockPath, { force: true });
+        if (age > 5_000) await removeLockWhen(lockPath, async (held) => held === undefined);
       } else {
         let alive = false;
         if (Number.isInteger(lock.pid)) { try { process.kill(lock.pid!, 0); alive = true; } catch (e) { alive = (e as NodeJS.ErrnoException).code === 'EPERM'; } }
-        // shortcut: a live holder is only taken over after 60 minutes (pid reuse), no heartbeat; add one if builds ever approach that.
-        if (!alive || Date.now() - (lock.at ?? 0) > 60 * 60_000) { await removeIf(lock.token); continue; }
+        // A live holder is taken over only once its stamp is stale (pid reuse, or a holder that stopped stamping).
+        if (!alive || Date.now() - (lock.at ?? 0) > LOCK_STALE_MS) await removeLockWhen(lockPath, async (held) => held?.token === lock.token);
       }
       if (Date.now() - started > waitMs) throw new IndexingInProgress(`Index lock wait expired after ${waitMs}ms.`);
       await new Promise(resolve => setTimeout(resolve, 50));
     }
   }
+  const stamp = setInterval(() => { stampLock(lockPath, token).catch(() => undefined); }, LOCK_STAMP_MS);
+  stamp.unref();
   try { return await action(); }
   catch (error) { if (isStorageError(error)) throw storageFailure(dirname(db.name), error, 64 * 1024 * 1024); throw error; }
-  finally { await removeIf(token); }
+  finally {
+    clearInterval(stamp);
+    // Cleanup must not replace the action's result or error, so nothing here may throw.
+    await removeLockWhen(lockPath, async (held) => held?.token === token).catch(() => undefined);
+    await removeOwnBackgroundLock(db.name, repoId).catch(() => undefined);
+  }
 }
 
 export async function indexRepositoryLocked(
@@ -150,7 +209,8 @@ export async function indexRepositoryLocked(
       saveDirectories(db, buildingId, directories);
       if (chunkInsertTrigger) db.exec('DROP TRIGGER chunks_ai');
       for (const file of candidates) {
-        if (!file.unchanged) {
+        // Skipped files carry no symbols or chunks, so they are always written fresh rather than copied.
+        if (!file.unchanged || file.skipped) {
           const stored = storeFile(db, repoId, buildingId, file, now, storeStatements);
           symbolCount += stored.symbols;
           chunkCount += stored.chunks;
@@ -199,6 +259,8 @@ export function storeFile(db: Database.Database, repoId: string, generationId: n
   };
   const language = file.language ?? detectLanguage(file.path);
   const fileId = Number(statements.file.run(repoId, generationId, file.path, file.contentHash, Math.round(file.mtimeMs), file.sizeBytes, language ?? null, now).lastInsertRowid);
+  // A skipped file keeps only its row: its stat identity is what refresh compares, and it has no text to search.
+  if (file.skipped) return { symbols: 0, chunks: 0 };
   const symbols = extractSymbols(file.content, file.path);
   for (const symbol of symbols) statements.symbol.run(fileId, symbol.name, symbol.kind, symbol.startLine, symbol.endLine);
   const chunks = chunkText(file.content, symbols);
@@ -215,7 +277,7 @@ export function storeFile(db: Database.Database, repoId: string, generationId: n
 export function applyIndexChanges(db: Database.Database, repoId: string, generationId: number, changes: Array<{ path: string; file: CandidateFile | null; oldId?: number }>, removedIds: number[], now: string): void {
   const namesFor = db.prepare('SELECT name FROM symbols WHERE file_id = ?');
   const names = new Set<string>();
-  const affected = new Set(changes.filter(change => change.file).map(change => change.path));
+  const affected = new Set(changes.filter(change => change.file && !change.file.skipped).map(change => change.path));
   const ids = [...new Set([...removedIds, ...changes.flatMap(change => change.oldId === undefined ? [] : [change.oldId])])];
   for (const id of ids) for (const { name } of namesFor.all(id) as Array<{ name: string }>) names.add(name);
   const remove = db.prepare('DELETE FROM files WHERE id = ?');
@@ -227,7 +289,9 @@ export function applyIndexChanges(db: Database.Database, repoId: string, generat
     const inserted = findFile.get(generationId, path) as { id: number };
     for (const { name } of namesFor.all(inserted.id) as Array<{ name: string }>) names.add(name);
   }
-  const namesList = [...names];
+  const fileCount = (db.prepare('SELECT COUNT(*) AS n FROM files WHERE generation_id = ?').get(generationId) as { n: number }).n;
+  const TRIVIAL_NAMES = new Set(['id', 'get', 'set', 'name', 'run', 'map', 'key', 'val', 'err', 'res', 'req', 'ctx', 'db', 'fs']);
+  const namesList = [...names].filter(name => fileCount <= 50 || (name.length > 2 && !TRIVIAL_NAMES.has(name)));
   const allFiles = namesList.some(name => !/[\p{L}\p{N}]/u.test(name));
   if (!allFiles) {
     const candidates = db.prepare('SELECT DISTINCT f.path FROM chunk_fts JOIN chunks c ON c.id = chunk_fts.rowid JOIN files f ON f.id = c.file_id WHERE chunk_fts MATCH ? AND f.generation_id = ?');
@@ -263,14 +327,44 @@ export function populateReferenceSites(db: Database.Database, generationId: numb
   }
   if (!paths) db.prepare('INSERT OR IGNORE INTO reference_index_generations(generation_id) VALUES (?)').run(generationId);
 }
+function sharedDirPrefix(a: string, b: string): number {
+  const partsA = a.split('/');
+  const partsB = b.split('/');
+  const limit = Math.min(partsA.length - 1, partsB.length - 1);
+  let shared = 0;
+  for (let i = 0; i < limit; i++) {
+    if (partsA[i] !== partsB[i]) break;
+    shared++;
+  }
+  return shared;
+}
+
+function rankTargetIds(sourceFileId: number, sourcePath: string, candidates: Array<{ id: number; fileId: number; path: string }>): number[] {
+  if (candidates.length <= 5) return candidates.map((c) => c.id);
+  const sourceDir = sourcePath.slice(0, Math.max(0, sourcePath.lastIndexOf('/')));
+  return [...candidates].sort((a, b) => {
+    const aSameFile = a.fileId === sourceFileId ? 0 : 1;
+    const bSameFile = b.fileId === sourceFileId ? 0 : 1;
+    if (aSameFile !== bSameFile) return aSameFile - bSameFile;
+    const aSameDir = a.path.slice(0, Math.max(0, a.path.lastIndexOf('/'))) === sourceDir ? 0 : 1;
+    const bSameDir = b.path.slice(0, Math.max(0, b.path.lastIndexOf('/'))) === sourceDir ? 0 : 1;
+    if (aSameDir !== bSameDir) return aSameDir - bSameDir;
+    const sharedDelta = sharedDirPrefix(sourcePath, b.path) - sharedDirPrefix(sourcePath, a.path);
+    if (sharedDelta !== 0) return sharedDelta;
+    return a.path.localeCompare(b.path);
+  }).slice(0, 5).map((c) => c.id);
+}
+
 function populateReferenceEdges(db: Database.Database, generationId: number, paths?: string[]): void {
-  const symbols = db.prepare('SELECT s.id, s.file_id AS fileId, s.name, s.start_line AS startLine, s.end_line AS endLine FROM symbols s JOIN files f ON f.id = s.file_id WHERE f.generation_id = ? ORDER BY f.path, s.start_line').all(generationId) as Array<{ id: number; fileId: number; name: string; startLine: number; endLine: number }>;
-  const targets = new Map<string, number[]>();
+  const symbols = db.prepare('SELECT s.id, s.file_id AS fileId, f.path AS path, s.name, s.start_line AS startLine, s.end_line AS endLine FROM symbols s JOIN files f ON f.id = s.file_id WHERE f.generation_id = ? ORDER BY f.path, s.start_line').all(generationId) as Array<{ id: number; fileId: number; path: string; name: string; startLine: number; endLine: number }>;
+  const targets = new Map<string, Array<{ id: number; fileId: number; path: string }>>();
   const byFile = new Map<number, typeof symbols>();
+  const pathByFileId = new Map<number, string>();
   for (const symbol of symbols) {
-    const targetIds = targets.get(symbol.name) ?? [];
-    targetIds.push(symbol.id);
-    targets.set(symbol.name, targetIds);
+    pathByFileId.set(symbol.fileId, symbol.path);
+    const targetList = targets.get(symbol.name) ?? [];
+    targetList.push({ id: symbol.id, fileId: symbol.fileId, path: symbol.path });
+    targets.set(symbol.name, targetList);
     const fileSymbols = byFile.get(symbol.fileId) ?? [];
     fileSymbols.push(symbol);
     byFile.set(symbol.fileId, fileSymbols);
@@ -289,8 +383,10 @@ function populateReferenceEdges(db: Database.Database, generationId: number, pat
   }
   const insert = db.prepare("INSERT OR IGNORE INTO edges (source_symbol_id, target_symbol_id, target_text, kind, confidence) VALUES (?, ?, ?, 'reference', 1)");
   const counts = new Map<number, Set<number>>();
+  const rankedCache = new Map<string, number[]>();
   for (const chunk of chunks) {
     const owners = byFile.get(chunk.fileId) ?? [];
+    const sourcePath = pathByFileId.get(chunk.fileId) ?? '';
     const lines = chunk.safeText.split('\n');
     const active: typeof owners = [];
     let nextOwner = 0;
@@ -301,9 +397,15 @@ function populateReferenceEdges(db: Database.Database, generationId: number, pat
       const source = active.reduce<(typeof owners)[number] | undefined>((best, symbol) => !best || symbol.endLine - symbol.startLine < best.endLine - best.startLine ? symbol : best, undefined);
       if (!source || (counts.get(source.id)?.size ?? 0) >= 100) continue;
       for (const [name] of lines[offset]!.matchAll(/[A-Za-z_$][\w$]*/g)) {
-        const matches = targets.get(name) ?? [];
-        for (let target = 0; target < Math.min(5, matches.length); target++) {
-          const targetId = matches[target]!;
+        const matches = targets.get(name);
+        if (!matches?.length) continue;
+        const cacheKey = `${chunk.fileId}:${name}`;
+        let ranked = rankedCache.get(cacheKey);
+        if (!ranked) {
+          ranked = rankTargetIds(chunk.fileId, sourcePath, matches);
+          rankedCache.set(cacheKey, ranked);
+        }
+        for (const targetId of ranked) {
           if (targetId === source.id) continue;
           let seen = counts.get(source.id);
           if (!seen) counts.set(source.id, seen = new Set());

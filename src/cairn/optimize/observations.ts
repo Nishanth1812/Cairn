@@ -14,6 +14,8 @@ export interface ReadObservation {
   reads: number;
   versions: number;
   identicalRepeats: number;
+  // Reads with offset/limit: they show part of the file, so they never add a version by content.
+  rangedReads?: number;
   // Model-visible chars loaded across reads of this file; drives the per-row
   // savings estimate (identical repeats are the truly avoidable share).
   readChars?: number;

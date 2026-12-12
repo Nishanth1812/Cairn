@@ -7,13 +7,19 @@ export interface SecretFinding {
 interface Pattern {
   readonly type: string;
   readonly regex: RegExp;
+  // Optional second check on a match, for shapes a regex cannot judge (entropy, character mix).
+  readonly accept?: (match: RegExpMatchArray) => boolean;
 }
 
 const patterns: readonly Pattern[] = [
   { type: 'pem-private-key', regex: /-----BEGIN\s+(?:(?:RSA|DSA|EC|OPENSSH|PGP)\s+)?(?:ENCRYPTED\s+)?PRIVATE\s+KEY-----[\s\S]+?-----END\s+(?:(?:RSA|DSA|EC|OPENSSH|PGP)\s+)?(?:ENCRYPTED\s+)?PRIVATE\s+KEY-----/g },
   { type: 'github-token', regex: /(?:ghp|gho|ghu|ghs|ghr)_[0-9a-zA-Z]{36,}/g },
   { type: 'github-token', regex: /github_pat_[a-zA-Z0-9_]{82}/g },
-  { type: 'api-key-sk', regex: /sk-[a-zA-Z0-9]{20,}/g },
+  // Covers legacy `sk-<alnum>` keys and hyphenated ones (`sk-ant-api03-...`, `sk-proj-...`). The lookbehind keeps words such as `risk-` and `disk-` out.
+  { type: 'api-key-sk', regex: /(?<![A-Za-z0-9_-])sk-[A-Za-z0-9_-]{20,}/g },
+  { type: 'npm-token', regex: /npm_[A-Za-z0-9]{36}/g },
+  { type: 'google-oauth-token', regex: /ya29\.[A-Za-z0-9_-]{20,}/g },
+  { type: 'sendgrid-key', regex: /SG\.[A-Za-z0-9_-]{16,}\.[A-Za-z0-9_-]{16,}/g },
   { type: 'aws-access-key', regex: /AKIA[0-9A-Z]{16}/g },
   { type: 'aws-secret-key', regex: /aws_secret_access_key\s*=\s*[a-zA-Z0-9/+=]{40}/gi },
   { type: 'jwt', regex: /eyJ[a-zA-Z0-9_-]{10,}\.(?:[a-zA-Z0-9_-]{10,}\.){1,2}[a-zA-Z0-9_-]{10,}/g },
@@ -32,10 +38,14 @@ const patterns: readonly Pattern[] = [
   { type: 'github-app-token', regex: /ghs_[a-zA-Z0-9]{36}/g },
   { type: 'github-oauth-token', regex: /gho_[a-zA-Z0-9]{36}/g },
   { type: 'github-refresh-token', regex: /ghr_[a-zA-Z0-9]{36}/g },
-  { type: 'generic-credential', regex: /(?<!REDACTED_)(?:api[_-]?key|apikey|secret|token|password)\s*[:=]\s*["'][^"']+["']/gi },
-  { type: 'generic-credential', regex: /(?<!REDACTED_)(?:api[_-]?key|apikey|secret|token|password|passwd)\s*[:=]\s*\S+/gi },
+  // A quoted value is a literal credential. The optional quote after the keyword covers JSON keys: `"token": "..."`.
+  { type: 'generic-credential', regex: /(?<!REDACTED_)(?:api[_-]?key|apikey|secret|token|password|passwd)["']?\s*[:=]\s*["'][^"']+["']/gi },
+  // A bare value must be a single token of 16+ characters that is not a call, member access or index: `token = getToken();` stays readable.
+  { type: 'generic-credential', regex: /(?<!REDACTED_)(?:api[_-]?key|apikey|secret|token|password|passwd)["']?\s*[:=]\s*([A-Za-z0-9_\-+/=]{16,})(?![A-Za-z0-9_\-+/=(\[]|\.[A-Za-z_]\w*[(.\[])/gi, accept: looksLikeBareCredential },
   { type: 'connection-string', regex: /(?:(?:postgres(?:ql)?|mysql|mongodb(?:\+srv)?|redis):\/\/)[^\s:@/]+:[^\s@/]+@[^\s]*/gi },
-  { type: 'connection-string', regex: /[a-z][a-z0-9+.\-]*:\/\/[^\s:@/]+:[^\s@/]+@/gi },
+  // The lookbehind lets a scheme start only at its first character. Without it, every letter inside a long run restarts the
+  // scheme scan, which is quadratic on large base64 or minified text.
+  { type: 'connection-string', regex: /(?<![a-z0-9+.\-])[a-z][a-z0-9+.\-]*:\/\/[^\s:@/]+:[^\s@/]+@/gi },
   { type: 'bearer-token', regex: /Authorization:\s*Bearer\s+[a-zA-Z0-9_\-.]+/gi },
 ];
 
@@ -53,13 +63,22 @@ function shannonEntropy(value: string): number {
   return entropy;
 }
 
+// Real bare tokens mix letters and digits and look random. Plain identifiers such as `accessTokenProvider2Factory` have
+// letter-word structure and score lower, so identifier-shaped values need a higher bar than values with `-`, `+`, `/` or `=`.
+function looksLikeBareCredential(match: RegExpMatchArray): boolean {
+  const value = match[1] ?? '';
+  if (!/[A-Za-z]/.test(value) || !/\d/.test(value)) return false;
+  const identifierShaped = /^[A-Za-z_][A-Za-z0-9_]*$/.test(value);
+  return shannonEntropy(value) >= (identifierShaped ? 4 : 3);
+}
+
 export function scanText(text: string): SecretFinding[] {
   const findings: SecretFinding[] = [];
-  for (const { type, regex } of patterns) {
+  for (const { type, regex, accept } of patterns) {
     regex.lastIndex = 0;
     for (const match of text.matchAll(regex)) {
       const start = match.index;
-      if (start !== undefined) findings.push({ type, start, end: start + match[0].length });
+      if (start !== undefined && (!accept || accept(match))) findings.push({ type, start, end: start + match[0].length });
     }
   }
 

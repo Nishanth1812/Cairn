@@ -1,41 +1,65 @@
 import { hasPromptSearchIntent } from '../hooks/promptIntent.js';
 
 type HookInput = { cwd?: string; prompt?: string; filePath?: string; path?: string; pattern?: string; ranged?: boolean; tool?: string; command?: string; session?: string };
-async function readHookInput(timeoutMs = 150): Promise<HookInput> {
+// Claude Code writes the payload at once; a read that is still open after this long is dropped and logged, never silently.
+const STDIN_WAIT_MS = 150;
+
+async function readHookInput(onDropped: (reason: string) => void, timeoutMs = STDIN_WAIT_MS): Promise<HookInput> {
   if (process.stdin.isTTY) return {};
   return new Promise((done) => {
     let raw = '';
-    const finish = () => { try {
-      const parsed = JSON.parse(raw) as { session_id?: unknown; agent_id?: unknown; cwd?: unknown; prompt?: unknown; tool_name?: unknown; tool_input?: { file_path?: unknown; path?: unknown; pattern?: unknown; offset?: unknown; limit?: unknown; command?: unknown } };
-      done({ session: typeof parsed.session_id === 'string' ? `${parsed.session_id}-${typeof parsed.agent_id === 'string' ? parsed.agent_id : ''}` : undefined, cwd: typeof parsed.cwd === 'string' ? parsed.cwd : undefined, prompt: typeof parsed.prompt === 'string' ? parsed.prompt : undefined,
-        filePath: typeof parsed.tool_input?.file_path === 'string' ? parsed.tool_input.file_path : undefined, path: typeof parsed.tool_input?.path === 'string' ? parsed.tool_input.path : undefined, pattern: typeof parsed.tool_input?.pattern === 'string' ? parsed.tool_input.pattern : undefined, ranged: parsed.tool_input?.offset != null || parsed.tool_input?.limit != null, tool: typeof parsed.tool_name === 'string' ? parsed.tool_name : undefined, command: typeof parsed.tool_input?.command === 'string' ? parsed.tool_input.command : undefined });
-    } catch { done({}); } };
-    const timer = setTimeout(() => { process.stdin.pause(); finish(); }, timeoutMs);
-    process.stdin.setEncoding('utf8').on('data', (chunk: string) => { raw += chunk; }).once('end', () => { clearTimeout(timer); finish(); });
+    let settled = false;
+    const timer = setTimeout(() => {
+      if (settled) return;
+      settled = true;
+      process.stdin.pause();
+      onDropped(`payload not complete after ${timeoutMs} ms (${raw.length} bytes read); hook ran without it`);
+      done({});
+    }, timeoutMs);
+    process.stdin.setEncoding('utf8').on('data', (chunk: string) => { raw += chunk; }).once('end', () => {
+      clearTimeout(timer);
+      if (settled) return;
+      settled = true;
+      try {
+        const parsed = JSON.parse(raw) as { session_id?: unknown; agent_id?: unknown; cwd?: unknown; prompt?: unknown; tool_name?: unknown; tool_input?: { file_path?: unknown; path?: unknown; pattern?: unknown; offset?: unknown; limit?: unknown; command?: unknown } };
+        done({ session: typeof parsed.session_id === 'string' ? `${parsed.session_id}-${typeof parsed.agent_id === 'string' ? parsed.agent_id : ''}` : undefined, cwd: typeof parsed.cwd === 'string' ? parsed.cwd : undefined, prompt: typeof parsed.prompt === 'string' ? parsed.prompt : undefined,
+          filePath: typeof parsed.tool_input?.file_path === 'string' ? parsed.tool_input.file_path : undefined, path: typeof parsed.tool_input?.path === 'string' ? parsed.tool_input.path : undefined, pattern: typeof parsed.tool_input?.pattern === 'string' ? parsed.tool_input.pattern : undefined, ranged: parsed.tool_input?.offset != null || parsed.tool_input?.limit != null, tool: typeof parsed.tool_name === 'string' ? parsed.tool_name : undefined, command: typeof parsed.tool_input?.command === 'string' ? parsed.tool_input.command : undefined });
+      } catch (error) { onDropped(`payload is not JSON (${raw.length} bytes): ${error instanceof Error ? error.message : String(error)}`); done({}); }
+    });
   });
 }
+
+const EVENTS = new Set(['session-start', 'user-prompt-submit', 'pre-tool-use', 'stop', 'pre-compact', 'maintenance']);
 
 // Kept apart from the command router so a hook only loads the modules it needs (every session start and stop pays this).
 export async function runHookCommand(event: string | undefined): Promise<{ code: number; data?: string }> {
   const logFailure = async (error: unknown) => { try { const { hookStateDir, logHookFailure } = await import('../hooks/claude.js'); await logHookFailure(hookStateDir(), error); } catch { /* Hooks must remain silent and successful when state storage is unavailable. */ } };
+  const tag = (error: Error) => new Error(`${event ?? 'hook'}: ${error.message}`);
   try {
-    if (event !== 'session-start' && event !== 'user-prompt-submit' && event !== 'pre-tool-use' && event !== 'stop' && event !== 'pre-compact') { await logFailure(new Error(`Unknown hook event: ${event ?? ''}`)); return { code: 0 }; }
-    // Claude Code sends the event payload as JSON on stdin; only the prompt hook needs it.
-    const input: HookInput = event === 'user-prompt-submit' || event === 'pre-tool-use' ? await readHookInput() : {};
+    if (!event || !EVENTS.has(event)) { await logFailure(new Error(`Unknown hook event: ${event ?? ''}`)); return { code: 0 }; }
+    // Claude Code sends the event payload as JSON on stdin; only the prompt and PreToolUse hooks need it.
+    const input: HookInput = event === 'user-prompt-submit' || event === 'pre-tool-use' ? await readHookInput((reason) => void logFailure(tag(new Error(reason)))) : {};
     if (event === 'user-prompt-submit' && !hasPromptSearchIntent(input.prompt ?? '')) return { code: 0 };
     const { runHookSafely } = await import('../integrations/claude-code/safeHook.js');
     const data = await runHookSafely(async () => {
+      if (event === 'maintenance') { const { runMaintenanceIfDue } = await import('../storage/maintenance.js'); const { hookStateDir } = await import('../hooks/claude.js'); await runMaintenanceIfDue(hookStateDir()); return ''; }
       if (event === 'pre-tool-use') { const { hookStateDir } = await import('../hooks/claude.js'); return (await import('../hooks/prompt.js')).runReadNudge({ stateDir: hookStateDir(), cwd: input.cwd, filePath: input.filePath, path: input.path, pattern: input.pattern, ranged: input.ranged, tool: input.tool, command: input.command, session: input.session }); }
       if (event === 'user-prompt-submit') { const { hookStateDir } = await import('../hooks/claude.js'); return (await import('../hooks/prompt.js')).runPromptHook({ stateDir: hookStateDir(), cwd: input.cwd, prompt: input.prompt ?? '' }); }
-      if (event === 'session-start') { const [{ hookStateDir, prefetchGitState, runSessionStartHook }, { ensureRepoOnboarded }] = await Promise.all([import('../hooks/claude.js'), import('../onboarding/auto.js')]); prefetchGitState(process.cwd()); const onboarded = await ensureRepoOnboarded(process.cwd(), { spawnIndex: false });
+      if (event === 'session-start') {
+        const [{ hookStateDir, prefetchGitState, runSessionStartHook }, { ensureRepoOnboarded }, { HOOK_BUSY_TIMEOUT_MS }] = await Promise.all([import('../hooks/claude.js'), import('../onboarding/auto.js'), import('../storage/db.js')]);
+        prefetchGitState(process.cwd(), hookStateDir());
+        // The hook never starts an indexer (spawnIndex: false) and never waits long on the database lock.
+        const onboarded = await ensureRepoOnboarded(process.cwd(), { spawnIndex: false, stateDir: hookStateDir(), busyTimeoutMs: HOOK_BUSY_TIMEOUT_MS });
         if (onboarded.reason === 'not-git') return (await import('../onboarding/workspace.js')).workspaceHint(process.cwd(), hookStateDir());
-        return runSessionStartHook({ stateDir: hookStateDir(), disableDetachedIndex: true });
+        const context = await runSessionStartHook({ stateDir: hookStateDir(), disableDetachedIndex: true });
+        // Due at most once a day, and started detached: the hook itself never waits for maintenance.
+        (await import('../storage/maintenance.js')).startMaintenanceIfDue(hookStateDir());
+        return context;
       }
       const { hookStateDir, runCheckpointHook } = await import('../hooks/claude.js');
       await runCheckpointHook({ stateDir: hookStateDir() });
       return '';
-    }, 400);
-    if (data === undefined) await logFailure(new Error(`Hook timed out: ${event} in ${process.cwd()}${input.tool ? `, ${input.tool}` : ''}`));
+    }, undefined, undefined, (error) => logFailure(tag(error)));
     return { code: 0, data: data || undefined };
   } catch (error) { await logFailure(error); return { code: 0 }; }
 }

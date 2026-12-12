@@ -1,3 +1,5 @@
+> Historical plan: paths used the former waymark/ layout; current code lives in src/cairn/.
+
 # Cairn Context Detailed Plan
 
 **Decision:** Improve the existing Context tool. Map is a related capability described in [its own plan](2026-11-05-cairn-map-detailed.md). Follow the [shared roadmap](2026-11-05-cairn-roadmap.md), constraints, and measurement protocol.

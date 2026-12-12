@@ -2,11 +2,11 @@
 // It parses only the fields the audit reports on; file content and tool output are measured
 // (lengths, truncated hashes) and never retained or emitted. Unknown shapes are skipped and
 // counted, so a host version change degrades to fewer observations instead of a false report.
-import { createReadStream } from 'node:fs';
 import { readdir, stat } from 'node:fs/promises';
 import { createHash } from 'node:crypto';
 import { join } from 'node:path';
 import { fingerprint, identityKey, redactAndClip, redactPath, safeCommandLabel, LARGE_OUTPUT_CHARS, type LargeOutputObservation, type ReadObservation, type SearchObservation, type UsageTotals } from './observations.js';
+import { forEachLine } from './lineReader.js';
 
 type JsonObject = Record<string, unknown>;
 
@@ -47,15 +47,71 @@ export interface SessionSummary {
   largeOutputs: LargeOutputObservation[];
   largeOutputCount: number;
   largeOutputChars: number;
+  nativeSearchCalls: number;
+  imageResults: number;
 }
 
+// Model-visible text of a tool result. An image result contributes its encoded (base64) data: its
+// size is measured and its bytes are only hashed for identity, never stored or emitted.
 function collectText(parts: unknown): string {
   if (typeof parts === 'string') return parts;
   if (!Array.isArray(parts)) return '';
   let text = '';
-  for (const part of parts) if (isObject(part) && part.type === 'text' && typeof part.text === 'string') text += part.text;
+  for (const part of parts) {
+    if (!isObject(part)) continue;
+    if (part.type === 'text' && typeof part.text === 'string') text += part.text;
+    else if (part.type === 'image' && isObject(part.source) && typeof part.source.data === 'string') text += part.source.data;
+  }
   return text;
 }
+
+function countImages(parts: unknown): number {
+  return Array.isArray(parts) ? parts.filter((part) => isObject(part) && part.type === 'image').length : 0;
+}
+
+// Shell commands that search files. Shaped like the classifier in hooks/prompt.ts (copied, not
+// imported: hook code is a separate host integration). Only the first word of each statement
+// counts, so a pipe filter such as "npm test | grep fail" is not a search, and "git grep" is not
+// matched at all. The pattern is best-effort (first operand, or -e / -name value) and is redacted.
+const SHELL_SEARCH = /^(?:(?:sudo|xargs)\s+)?(e?grep|fgrep|rg|ag|find|findstr|Select-String|sls)(?=\s|$)/i;
+const SHELL_TOOLS = new Set(['bash', 'powershell']);
+
+function shellStatements(command: string): string[] {
+  // Separators inside quotes belong to a pattern: grep -E "a|b" file.ts is one command.
+  const masked = command.replace(/"(?:\\.|[^"\\])*"|'[^']*'/g, (quoted) => '_'.repeat(quoted.length));
+  const parts: string[] = [];
+  let from = 0;
+  for (const match of masked.matchAll(/&&|\|\||;|\n|\(/g)) {
+    parts.push(command.slice(from, match.index));
+    from = match.index + match[0].length;
+  }
+  parts.push(command.slice(from));
+  return parts.map((part) => part.trim());
+}
+
+export function shellSearchOf(command: string): { tool: string; pattern?: string } | undefined {
+  for (const raw of shellStatements(command)) {
+    // Leading VAR=value assignments (PASSWORD=... rg needle) run the command that follows them.
+    const statement = raw.replace(/^(?:[A-Za-z_][A-Za-z0-9_]*=\S*\s+)+/, '');
+    const match = SHELL_SEARCH.exec(statement);
+    if (!match) continue;
+    // Cut at the first pipe outside quotes: grep -E "a|b" file.ts has no pipe.
+    const masked = statement.replace(/"(?:\\.|[^"\\])*"|'[^']*'/g, (quoted) => '_'.repeat(quoted.length));
+    const cut = masked.indexOf('|');
+    const beforePipe = cut < 0 ? statement : statement.slice(0, cut);
+    const words = (beforePipe.match(/"[^"]*"|'[^']*'|\S+/g) ?? []).map((word) => word.replace(/^["']|["']$/g, ''));
+    const tool = (match[1] ?? '').toLowerCase();
+    const args = words.slice(words.findIndex((word) => word.toLowerCase() === (match[1] ?? '').toLowerCase()) + 1);
+    const named = args.findIndex((word) => ['-e', '--regexp', '-name', '-iname', '-path'].includes(word));
+    if (named >= 0 && args[named + 1] !== undefined) return { tool, pattern: args[named + 1] };
+    const operand = tool === 'find' ? undefined : args.find((word) => !word.startsWith('-'));
+    return operand === undefined ? { tool } : { tool, pattern: operand };
+  }
+  return undefined;
+}
+
+// Edits to a file start a new version of it for the purposes of ranged reads (see absorbUser).
+const EDIT_TOOLS = new Set(['edit', 'write', 'multiedit', 'notebookedit']);
 
 // A compiled view pairing tool_use with its tool_result, kept per session (never across sessions).
 interface DanglingTool {
@@ -66,13 +122,14 @@ interface DanglingTool {
   searchPath?: string;
   glob?: string;
   type?: string;
+  ranged?: boolean;
 }
 
 export class ClaudeTranscript {
   readonly sessions: SessionSummary[] = [];
   readonly skipped: { session: string; reason: string }[] = [];
   private readonly pending = new Map<string, DanglingTool>();
-  private readonly reads = new Map<string, ReadObservation & { labels: Map<string, string> }>();
+  private readonly reads = new Map<string, ReadObservation & { labels: Set<string>; seen: Set<string>; rangedEpoch: number }>();
   private readonly searches = new Map<string, SearchObservation>();
   private readonly largeOutputs: LargeOutputObservation[] = [];
   usage: UsageTotals | null = null;
@@ -82,6 +139,11 @@ export class ClaudeTranscript {
   toolResultChars = 0;
   largeOutputCount = 0;
   largeOutputChars = 0;
+  // Grep, Glob and shell search calls (every call, not only repeats) and image results measured by size.
+  nativeSearchCalls = 0;
+  imageResults = 0;
+  // Per file: how many edit tool calls touched it so far. A read after an edit starts a new version.
+  private readonly editEpochs = new Map<string, number>();
   private startedAt?: string;
   private endedAt?: string;
   private readonly usageByModel = new Map<string, UsageTotals>();
@@ -93,28 +155,11 @@ export class ClaudeTranscript {
   constructor(readonly sessionId: string, readonly file: string, readonly project: string, readonly bytes: number) {}
 
   async read(): Promise<void> {
-    const stream = createReadStream(this.file, { encoding: 'utf8' });
-    let rest = '';
-    let oversized = false;
-    try {
-      for await (const chunk of stream) {
-        let remaining = rest + chunk;
-        let end: number;
-        while ((end = remaining.indexOf('\n')) >= 0) {
-          const line = remaining.slice(0, end).replace(/\r$/, '');
-          if (oversized || line.length > MAX_LINE_CHARS) { this.lines++; this.malformedLines++; }
-          else this.absorbLine(line);
-          oversized = false;
-          remaining = remaining.slice(end + 1);
-        }
-        if (oversized || remaining.length > MAX_LINE_CHARS) { oversized = true; rest = ''; }
-        else rest = remaining;
-      }
-      if (oversized) { this.lines++; this.malformedLines++; }
-      else if (rest) this.absorbLine(rest.replace(/\r$/, ''));
-    } finally {
-      stream.destroy();
-    }
+    // Lines over the cap are counted as malformed without being retained (see forEachLine).
+    await forEachLine(this.file, MAX_LINE_CHARS, (line) => {
+      if (line === null) { this.lines++; this.malformedLines++; }
+      else this.absorbLine(line);
+    });
   }
 
   private absorbLine(line: string): void {
@@ -193,13 +238,20 @@ export class ClaudeTranscript {
       const tool = asString(item.name) ?? 'unknown';
       const toolId = asString(item.id);
       if (toolId && this.toolUses.has(toolId)) continue;
+      const editTarget = EDIT_TOOLS.has(tool.toLowerCase()) ? asString(input.file_path) ?? asString(input.notebook_path) : undefined;
+      if (editTarget) {
+        const key = identityKey(editTarget);
+        this.editEpochs.set(key, (this.editEpochs.get(key) ?? 0) + 1);
+      }
+      const ranged = input.offset !== undefined || input.limit !== undefined;
       if (toolId) { this.toolUses.add(toolId); this.toolCalls++; this.pending.set(toolId, { tool,
         file: asString(input.file_path),
         command: asString(input.command),
         pattern: asString(input.pattern),
         searchPath: asString(input.path),
         glob: asString(input.glob),
-        type: asString(input.type) }); }
+        type: asString(input.type),
+        ...(ranged ? { ranged: true } : {}) }); }
       else this.toolCalls++;
     }
   }
@@ -212,6 +264,7 @@ export class ClaudeTranscript {
       if (toolUseId && this.toolResults.has(toolUseId)) continue;
       if (toolUseId) this.toolResults.add(toolUseId);
       const text = collectText(item.content);
+      this.imageResults += countImages(item.content);
       this.toolResultChars += text.length;
       const pending = toolUseId === undefined ? undefined : this.pending.get(toolUseId);
       if (!pending) continue;
@@ -223,40 +276,68 @@ export class ClaudeTranscript {
         this.largeOutputs.push({ tool: pending.tool, ...describeTarget(pending), chars: text.length, fingerprint: fingerprint(text) });
       }
       if (!toolUseId) continue;
+      const tool = pending.tool.toLowerCase();
       // Only Read loads a file; Write/Edit and friends name a file_path too but never read it, so
       // counting every file-bearing tool would report writes and edits as repeated reads.
-      if (pending.file && !mark && text.trim() && pending.tool.toLowerCase() === 'read') {
-        const key = identityKey(pending.file);
-        const record = this.reads.get(key) ?? { path: redactPath(pending.file), reads: 0, versions: 0, identicalRepeats: 0, readChars: 0, firstTimestamp: timestamp, lastTimestamp: timestamp, labels: new Map() };
-        const hash = fingerprint(text);
-        if (hash && !record.labels.has(hash)) { record.labels.set(hash, hash); record.versions++; }
-        else if (hash) record.identicalRepeats++;
-        record.reads++;
-        record.readChars = (record.readChars ?? 0) + text.length;
-        if (timestamp) record.lastTimestamp = timestamp;
-        this.reads.set(key, record);
-      }
+      if (pending.file && !mark && text.trim() && tool === 'read') this.absorbRead(pending.file, pending.ranged === true, timestamp, text);
       // Only Grep (content search) and Glob (path search) are searches. Their identity is the
       // pattern plus the normalized search path plus the Grep glob/type filters when present:
       // the same pattern under a different filter is a different search, not a repeat of it.
-      const searchTool = pending.tool.toLowerCase();
-      if (pending.pattern && (searchTool === 'grep' || searchTool === 'glob')) {
-        const pattern = redactAndClip(pending.pattern);
-        const searchPath = redactAndClip(pending.searchPath ?? '');
-        const glob = pending.glob ? redactAndClip(pending.glob) : undefined;
-        const type = pending.type ? redactAndClip(pending.type) : undefined;
-        const key = createHash('sha256').update(JSON.stringify([pending.tool, pending.pattern, identityKey(pending.searchPath ?? ''), pending.glob ?? '', pending.type ?? ''])).digest('hex');
-        const record = this.searches.get(key) ?? { tool: pending.tool, pattern, searchPath, calls: 0, ...(glob ? { glob } : {}), ...(type ? { type } : {}) };
+      if (tool === 'grep' || tool === 'glob') {
+        this.nativeSearchCalls++;
+        if (pending.pattern) {
+          const pattern = redactAndClip(pending.pattern);
+          const searchPath = redactAndClip(pending.searchPath ?? '');
+          const glob = pending.glob ? redactAndClip(pending.glob) : undefined;
+          const type = pending.type ? redactAndClip(pending.type) : undefined;
+          const key = createHash('sha256').update(JSON.stringify([pending.tool, pending.pattern, identityKey(pending.searchPath ?? ''), pending.glob ?? '', pending.type ?? ''])).digest('hex');
+          const record = this.searches.get(key) ?? { tool: pending.tool, pattern, searchPath, calls: 0, ...(glob ? { glob } : {}), ...(type ? { type } : {}) };
+          record.calls++;
+          this.searches.set(key, record);
+        }
+      }
+      // A shell search (rg, grep, find, Select-String ...) run through Bash or PowerShell is the same
+      // native sweep Cairn Context asks agents to avoid. Its identity is the whole command, hashed and
+      // never stored; the report names the tool and the best-effort pattern only.
+      const shell = SHELL_TOOLS.has(tool) && pending.command ? shellSearchOf(pending.command) : undefined;
+      if (shell && pending.command) {
+        this.nativeSearchCalls++;
+        const key = createHash('sha256').update(JSON.stringify(['shell', pending.tool, pending.command])).digest('hex');
+        const record = this.searches.get(key) ?? { tool: `${pending.tool} (${shell.tool})`, pattern: shell.pattern === undefined ? '(no pattern)' : redactAndClip(shell.pattern), searchPath: '', calls: 0 };
         record.calls++;
         this.searches.set(key, record);
       }
     }
   }
 
+  // Full reads are versions by content hash. Ranged reads (offset/limit) show part of a file, so
+  // they never add a version by content: ranged reads of one file are one version until an edit
+  // to that file starts a new one. Every read counts toward reads and identical repeats.
+  private absorbRead(file: string, ranged: boolean, timestamp: string | undefined, text: string): void {
+    const hash = fingerprint(text);
+    if (!hash) return;
+    const key = identityKey(file);
+    const record = this.reads.get(key) ?? { path: redactPath(file), reads: 0, versions: 0, identicalRepeats: 0, rangedReads: 0, readChars: 0, firstTimestamp: timestamp, lastTimestamp: timestamp, labels: new Set<string>(), seen: new Set<string>(), rangedEpoch: -1 };
+    this.reads.set(key, record);
+    if (record.seen.has(hash)) record.identicalRepeats++;
+    record.seen.add(hash);
+    if (ranged) {
+      const epoch = this.editEpochs.get(key) ?? 0;
+      record.rangedReads = (record.rangedReads ?? 0) + 1;
+      if (record.rangedEpoch !== epoch) { record.versions++; record.rangedEpoch = epoch; }
+    } else if (!record.labels.has(hash)) {
+      record.labels.add(hash);
+      record.versions++;
+    }
+    record.reads++;
+    record.readChars = (record.readChars ?? 0) + text.length;
+    if (timestamp) record.lastTimestamp = timestamp;
+  }
+
   summary(): SessionSummary {
     const reads = [...this.reads.values()]
       .filter((record) => record.reads > 1)
-      .map((record) => ({ path: record.path, reads: record.reads, versions: record.versions, identicalRepeats: record.identicalRepeats, readChars: record.readChars, firstTimestamp: record.firstTimestamp, lastTimestamp: record.lastTimestamp }))
+      .map((record) => ({ path: record.path, reads: record.reads, versions: record.versions, identicalRepeats: record.identicalRepeats, rangedReads: record.rangedReads, readChars: record.readChars, firstTimestamp: record.firstTimestamp, lastTimestamp: record.lastTimestamp }))
       .sort((a, b) => b.identicalRepeats - a.identicalRepeats || b.reads - a.reads);
     const searches = [...this.searches.values()].filter((record) => record.calls > 1).sort((a, b) => b.calls - a.calls);
     const large = [...this.largeOutputs].sort((a, b) => b.chars - a.chars).slice(0, 5);
@@ -279,6 +360,8 @@ export class ClaudeTranscript {
       largeOutputs: large,
       largeOutputCount: this.largeOutputCount,
       largeOutputChars: this.largeOutputChars,
+      nativeSearchCalls: this.nativeSearchCalls,
+      imageResults: this.imageResults,
     };
   }
 }

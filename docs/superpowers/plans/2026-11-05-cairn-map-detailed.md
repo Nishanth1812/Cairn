@@ -1,3 +1,5 @@
+> Historical plan: paths used the former waymark/ layout; current code lives in src/cairn/.
+
 # Cairn Map Detailed Plan
 
 **Decision:** Treat mapping as a capability of Cairn Context, not a separate index or product in the first release. Follow the [shared roadmap](2026-11-05-cairn-roadmap.md) and [Context plan](2026-11-05-cairn-context-detailed.md).

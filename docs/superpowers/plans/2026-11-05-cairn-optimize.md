@@ -1,3 +1,5 @@
+> Historical plan: paths used the former waymark/ layout; current code lives in src/cairn/.
+
 # Cairn Optimize Plan
 
 > Earlier product outline. The updated scope and implementation gates are in [Cairn Optimize](2026-11-05-cairn-optimize-detailed.md) and the [Cairn roadmap](2026-11-05-cairn-roadmap.md).

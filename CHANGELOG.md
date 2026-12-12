@@ -1,5 +1,42 @@
 # Changelog
 
+## 0.3.0 (2026-12-12)
+
+### Search, Indexing & Ranking
+- **Symbol extraction & references:** multiline declaration scanning so wrapped signatures preserve full `endLine`; added TS `enum`, Rust `const`/`static`, Python module variables, C `#define`, C# rules (with `--refs` support), and `.mjs`/`.cjs`/`.mts`/`.cts` language mapping; template `${...}` interpolation, multi-line `import`, Python `from ... import`, CommonJS `require(...)`, and `export * as ns` re-export detection via a shared classifier.
+- **Indexing reliability & hygiene:** cached skipped binary, >2 MB, and invalid-UTF-8 files so they no longer disable incremental `patchSmall` updates; preserved rows on transient `stat`/read errors; enforced a shared 2 MB cap and bounded concurrency in both walk and patch; excluded lockfiles, CSV/TSV dumps, notebooks, minified bundles/maps, and >256 KB generated JSON by default; atomic `wx` index/background lock creation and cleanup; locality-ranked reference edges and bounded common-name fan-out.
+- **Lookup, packing & benchmark:** case-insensitive deterministic definition lookup; per-file window cap (2), calibrated code token estimation, and strict budget clipping even on item 0; non-ASCII case-insensitive `--exact` search and streaming `.iterate()` regex timeout guard; stopword-stripped all-terms baseline and CLI-aligned chunk packing in `cairn context bench retrieval`; `search` accepts both `--refs <symbol>` and `"<symbol>" --refs`.
+- **Feedback & pre-0.3.0 search additions:** regex search (`search --regex`), `--exact`, `--kind`, `--path`, camelCase/stem matching, and the `feedback` / `feedback list|replay|resolve` review loop.
+
+### Security
+- Matched hyphenated `sk-ant-`/`sk-proj-`, `npm_`, `ya29.`, and `SG.` tokens without redacting ordinary code expressions (`const token = getToken()`), eliminated quadratic connection-string scanning, and updated `redactDeep` to redact object keys and preserve `Date` values.
+- Excluded `.npmrc`, `.yarnrc.yml`, `.netrc`/`_netrc`, `.pypirc`, `.git-credentials`, `.pgpass`, `.htpasswd`, `*.tfvars`, `*.tfstate`, `secrets.*`, `credentials.json`, `.aws/credentials`, `.docker/config.json`, and `.config/gcloud/**` while matching filename rules by basename only.
+
+### Hooks, Storage, Telemetry & Health
+- Unified `getUserPaths` resolver (adding macOS paths and `WEFT_STATE_DIR` parity for CLI and hooks), set `PRAGMA busy_timeout` before `PRAGMA journal_mode = WAL` to prevent first-open races, made migrations transaction-rechecked with non-fatal checksum warnings for already-applied migrations, and added UTF-8 BOM tolerance plus corrupt-config `.bad` backups.
+- Bounded 250 ms hook busy timeouts, early return before opening SQLite on non-lookup commands, bounded `hooks.log` error/timeout logging, tightened prompt entity triggers, and priority-ordered session-start trimming.
+- Added throttled daily `runMaintenance` (pruning old telemetry, capping checkpoint `changedFiles` at 200, removing excess `.corrupt-*` backups, stale `*.background.lock` files, orphan `sweep-gate/` files, and unregistered repo stamps), wired into `cairn context clean --scope all --yes`.
+- Fixed auto-onboarding for repositories inside `$HOME` subdirectories (while protecting `$HOME` itself), stopped `SessionStart` workspace hints from spawning background indexers, guarded `portfolio` against missing repository paths, fixed `doctor` hook advice (`--hooks` / `--tool-hints`), and added `observability` metadata + subagent-aware session attribution in `stats`.
+
+### Optimize
+- Linear-time streaming readers for Claude Code transcripts and Codex rollouts, uniform redaction across all OpenCode fields, per-session v1/v2 schema selection in mixed databases, JSON1-projected large-output queries, and exit/SIGINT/SIGTERM temp snapshot cleanup with >1 h orphan sweeping.
+- Accurate ranged-read version tracking, shell-search (`rg`/`grep`/`Select-String`) detection, image result sizing, provider-reported usage totals in reports, shared project selection across `sessions` and `audit`, and opt-in `--with-cairn-telemetry` for Claude Code audits.
+
+### CLI, Verify, DevPulse Migration & Packaging
+- Enforced `maxTrackedFiles` before indexing on all search paths, fixed and honoured `onboard --harness`, aligned `-2`/`-3` repo-name suffixing and exact-case-first matching, read `--version` from `package.json`, fixed `instructions sync` exit code, added `cairn context verify` routing and quoted argv handling, and moved Windows-safe `dist` swapping into `tools/swap-dist.mjs`.
+- Fixed Windows verbatim `cmd` quoting, before/after `changedFiles` union, extensionless suggestions, `jest` flags, and multi-layout test discovery in `verification`; fixed table-aware TOML parsing, same-run name deduplication, redacted `saveCheckpoint` note imports, post-commit intent writes, and 16 KB truncation reporting in `migrate devpulse`.
+- Removed unused `waymark-compat.mjs`, updated managed instruction blocks (`CLAUDE.md` / `AGENTS.md`), and updated dependencies (`better-sqlite3` 13.2.0, `eslint` 10.17.0, `rolldown` 1.5.0, `typescript-eslint` 8.75.0, `@types/node` 24.19.5) with 0 audit vulnerabilities.
+
+## 0.2.0
+
+- Optimize (`cairn optimize`): a read-only, consent-gated audit of assistant session data for Claude Code, Codex, and OpenCode, with `--host` selection, session discovery and exact session targeting, per-project rollups, live OpenCode snapshots read consistently, and `compare` for two audit reports.
+- Windows: repository lookup canonicalizes short-path working directories (for example `RUNNER~1`), so registered repos are found from any cwd spelling.
+- Search and indexing overhaul: incremental updates, ignore-aware walking, and query parsing; the command is `cairn context` (formerly the Waymark command).
+- The Optimize guide ships with the CLI (`docs/optimize.md`).
+- Agent instruction text and the Claude Code and Codex managed blocks were revised.
+- Dependency bumps: eslint 10.14, @types/better-sqlite3 9.6.
+
+
 ## 0.1.0
 
 - Uninstall preserves user instruction text surrounding Cairn's managed blocks.

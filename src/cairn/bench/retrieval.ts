@@ -6,23 +6,30 @@ import { searchChunks } from '../context/search.js';
 import { rankCandidates } from '../context/ranker.js';
 import { packContext } from '../context/packer.js';
 import { walkRepository } from '../indexer/walker.js';
+import { queryTerms } from '../context/query.js';
 import type Database from 'better-sqlite3';
 
 export type RetrievalQuery = { query: string; expectedTop3: string[]; split?: 'tuning' | 'heldout'; repo?: string };
 
+const BASELINE_STOPWORDS = new Set(['the', 'and', 'for', 'are', 'where', 'how', 'what', 'when', 'which', 'with', 'from', 'that', 'this', 'into', 'does']);
+
 function baseline(files: Awaited<ReturnType<typeof walkRepository>>, query: string): Array<{ path: string; text: string }> {
-  const terms = [...new Set(query.toLowerCase().match(/[a-z0-9_./-]+/g) ?? [])].filter((term) => term.length > 1);
-  const matches: Array<{ path: string; text: string }> = [];
+  const terms = [...new Set(queryTerms(query).map((term) => term.toLowerCase()))].filter((term) => term.length > 2 && !BASELINE_STOPWORDS.has(term));
+  if (!terms.length) return [];
+  const allMatch: Array<{ path: string; text: string }> = [];
+  const partial: Array<{ path: string; text: string; hits: number }> = [];
   for (const file of files) {
-    const text = file.content;
-    const lower = text.toLowerCase();
-    if (terms.some((term) => lower.includes(term))) matches.push({ path: file.path, text });
+    const lower = file.content.toLowerCase();
+    let hits = 0;
+    for (const term of terms) if (lower.includes(term)) hits++;
+    if (hits === terms.length) allMatch.push({ path: file.path, text: file.content });
+    else if (hits > 0) partial.push({ path: file.path, text: file.content, hits });
   }
-  return matches.slice(0, 5);
+  if (allMatch.length) return allMatch.slice(0, 5);
+  return partial.sort((a, b) => b.hits - a.hits).slice(0, 5).map(({ path, text }) => ({ path, text }));
 }
 
-export async function runRetrievalBenchmark(db: Database.Database, repoId: string, root: string, queries: RetrievalQuery[], outputDir: string, indexMs?: number) {
-  const queryFixture = 'tests/cairn/golden/queries.json';
+export async function runRetrievalBenchmark(db: Database.Database, repoId: string, root: string, queries: RetrievalQuery[], outputDir: string, indexMs?: number, queryFixture = 'tests/cairn/golden/queries.json') {
   const corpus = (await walkRepository(root)).filter((file) => file.path !== queryFixture);
   const rows: Array<{ query: string; split: 'tuning' | 'heldout'; expectedTop3: string[]; baselineTokens: number; weftTokens: number; ratio: number | null; hitAt1: boolean; hitAt3: boolean; hitAt5: boolean; baselineFiles: string[]; weftFiles: string[] }> = [];
   for (const entry of queries) {
@@ -30,7 +37,8 @@ export async function runRetrievalBenchmark(db: Database.Database, repoId: strin
     const baselineTokens = hits.reduce((sum, hit) => sum + estimateTokens(hit.text), 0);
     const ranked = rankCandidates(searchChunks(db, repoId, entry.query, 100).filter((item) => item.path !== queryFixture), entry.query);
     const rankedPaths = [...new Set(ranked.map((item) => item.path))];
-    const compact = packContext(ranked.filter((item, index) => ranked.findIndex(other => other.path === item.path) === index).slice(0, 2), 1000, entry.query);
+    const topPaths = new Set(rankedPaths.slice(0, 2));
+    const compact = packContext(ranked.filter((item) => topPaths.has(item.path)), 1000, entry.query);
     const output = formatContext(compact.items, entry.query);
     const expected = new Set(entry.expectedTop3);
     const hit = (count: number) => rankedPaths.slice(0, count).some((path) => expected.has(path));

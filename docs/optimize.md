@@ -40,6 +40,7 @@ Host data locations (each named in the consent prompt before anything is read):
 - Session listing also requires `--consent`; it emits IDs, project names and stored timestamps only, never transcript contents. Listing does not prove a session is active.
 - Read-only: host transcript files and the OpenCode main database and WAL contents are not modified, checkpointed or deleted. With live sidecars, SQLite's read-only online backup captures a consistent point-in-time view, including committed WAL data, in a private temporary database. SQLite may create or update transient reader-lock/mark bytes in the source `-shm` sidecar while opening the live database; Cairn never writes session data or changes the WAL. The private snapshot is removed after the read, and failures report the data as unknown rather than stale. Nothing is installed and no hooks are added. Uninstalling means removing the package; there is nothing else to reverse.
 - Local only: no network calls, no uploads. Reports contain file paths, search patterns, sizes, and truncated content fingerprints - never file content or tool output content. Shell commands are reported by executable name only: arguments are dropped entirely because they can hold credentials, and pattern-matching redaction cannot recognize every secret shape. Any incidental secret that slips into the remaining text fields goes through the project's best-effort redaction, which is a best effort, not a guarantee.
+- Opt-in Cairn telemetry (`--with-cairn-telemetry`, Claude Code only): opens the Cairn state database strictly read-only to report `cairn context` lookup counts alongside each session's native searches and large tool outputs. If no Cairn database exists yet, the audit reports that clearly and exits 0.
 - Isolation: reads and searches are ranked per session. Nothing is proposed across sessions, because cross-session reuse is not safely serviceable without verified session identity.
 - Project scoping fails closed: `--project` must name one project (exact, or a unique suffix of the name). An ambiguous hint, the fallback `unknown` bucket, or a misspelled flag is an error rather than a wider scan.
 - Deletion of session data remains in the host's hands. Cairn stores nothing; its only copy is the private temporary OpenCode snapshot described above, removed after each read.
@@ -72,6 +73,7 @@ cairn optimize audit --consent       local audit (Claude Code is the default hos
   --session-id <id>                  audit one exact session ID; whether it is still running is unknown
   --sessions <n>                     override the 500-session cap (largest files first by default)
   --recent                           prioritize recent files (Claude/Codex mtime estimate; OpenCode session activity)
+  --with-cairn-telemetry             include per-session `cairn context` lookup counts from the Cairn state DB (claude-code only; strictly read-only)
   --home <dir>                       alternate host home (tests, alternate installs)
   --json                             full machine-readable report with provenance labels
 Global flags: --json --quiet --verbose; `cairn optimize --help` for details

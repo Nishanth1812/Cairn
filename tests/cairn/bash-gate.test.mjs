@@ -29,24 +29,31 @@ const allowed = (output) => output?.permissionDecision !== 'deny';
 const rowsFor = (session) => { const db = new Database(dbPath(), { readonly: true }); try { return db.prepare('SELECT tool FROM tool_calls WHERE session = ?').all(session); } finally { db.close(); } };
 
 before(() => {
-  mkdirSync(join(repo, '.git'));
+  execFileSync('git', ['init', '--quiet'], { cwd: repo, stdio: 'ignore' });
   mkdirSync(join(repo, 'src'));
   writeFileSync(join(repo, 'src', 'billing.js'), 'export function computeInvoiceTotal(items) {\n  return items.reduce((sum, item) => sum + item.price, 0);\n}\n');
   cli('init');
   writeFileSync(join(repo, 'src', 'large.js'), 'const row = 1;\n'.repeat(4000)); // over the 32 KB whole-read threshold
-  cli('search', 'computeInvoiceTotal'); // indexes and registers the repo; the hook only records against a registered one
+  cli('repos', 'register');
+  cli('index'); // indexes synchronously so the hook sees an active generation before the first test runs
 });
 after(() => { rmSync(repo, { recursive: true, force: true, maxRetries: 30, retryDelay: 200 }); rmSync(home, { recursive: true, force: true, maxRetries: 30, retryDelay: 200 }); });
 
-test('broad Bash searches are allowed and receive at most two hints per session', () => {
+test('broad Bash searches are allowed and receive at most five hints per session', () => {
   const session = 'bash-gate-a';
   const first = bash(session, 'grep -rn computeInvoiceTotal src');
   const second = bash(session, 'rg computeInvoiceTotal');
-  const third = bash(session, 'find . -name "*.js"');
-  assert.ok(allowed(first) && allowed(second) && allowed(third));
-  assert.ok(first.additionalContext && second.additionalContext);
-  assert.equal(third, null);
-  assert.deepEqual(rowsFor(`${session}-`).map((row) => row.tool), ['Bash-search', 'Bash-search', 'Bash-search', 'hook_advisory', 'hook_advisory']);
+  const rest = [1, 2, 3].map(() => bash(session, 'find . -name "*.js"'));
+  const sixth = bash(session, 'find . -name "*.js"');
+  assert.ok([first, second, ...rest, sixth].every(allowed));
+  assert.ok([first, second, ...rest].every((output) => output.additionalContext));
+  assert.equal(sixth, null);
+  assert.equal(rowsFor(`${session}-`).filter((row) => row.tool === 'hook_advisory').length, 5);
+});
+
+test('a quoted alternation on a named file is not a broad search', () => {
+  assert.equal(bash('quoted-gate', 'grep -nE "computeInvoiceTotal|price" src/billing.js'), null);
+  assert.equal(bash('quoted-gate', 'grep -n "reduce(\\|price" src/billing.js'), null);
 });
 
 test('a search after a chained command remains allowed', () => {
@@ -76,10 +83,9 @@ test('feedback remains optional and broad searches continue without it', () => {
 test('a whole-file read of a large file may receive a rate-limited hint', () => {
   const session = 'read-gate-a';
   const big = join(repo, 'src', 'large.js');
-  assert.equal(read(session, big)?.permissionDecision, undefined);
-  assert.equal(read(session, big)?.permissionDecision, undefined);
+  for (let i = 0; i < 5; i++) assert.equal(read(session, big)?.permissionDecision, undefined);
   assert.equal(read(session, big), null);
-  assert.deepEqual(rowsFor(`${session}-`).map((row) => row.tool).sort(), ['Read-whole', 'Read-whole', 'Read-whole', 'hook_advisory', 'hook_advisory'].sort());
+  assert.equal(rowsFor(`${session}-`).filter((row) => row.tool === 'hook_advisory').length, 5);
 });
 
 test('a ranged read and a small file are not sweeps', () => {

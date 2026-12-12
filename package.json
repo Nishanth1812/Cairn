@@ -1,6 +1,6 @@
 {
   "name": "@nishanth1812/cairn",
-  "version": "0.2.0",
+  "version": "0.3.0",
   "description": "Cairn Context: a local code index for AI coding agents.",
   "type": "module",
   "repository": {
@@ -26,7 +26,7 @@
   "scripts": {
     "prebuild": "node -e \"require('node:fs').rmSync('dist-next',{recursive:true,force:true})\"",
     "build": "tsc --noEmit && rolldown -c",
-    "postbuild": "node -e \"const f=require('node:fs');try{f.renameSync('dist','dist-old')}catch{}f.renameSync('dist-next','dist');f.rmSync('dist-old',{recursive:true,force:true})\"",
+    "postbuild": "node tools/swap-dist.mjs",
     "typecheck": "tsc --noEmit",
     "lint": "eslint src/cairn",
     "test": "node --test \"tests/cairn/*.test.mjs\"",
@@ -44,15 +44,15 @@
   ],
   "license": "GPL-3.0-only",
   "dependencies": {
-    "better-sqlite3": "^13.1.1"
+    "better-sqlite3": "^13.2.0"
   },
   "devDependencies": {
     "@types/better-sqlite3": "^7.6.12",
-    "@types/node": "^24.0.0",
-    "eslint": "^10.14.0",
-    "rolldown": "^1.3.3",
+    "@types/node": "^24.19.5",
+    "eslint": "^10.17.0",
+    "rolldown": "^1.5.0",
     "typescript": "^6.0.3",
-    "typescript-eslint": "^8.72.2"
+    "typescript-eslint": "^8.75.0"
   },
   "engines": {
     "node": ">=24"

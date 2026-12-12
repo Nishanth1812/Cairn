@@ -1,7 +1,7 @@
 #!/usr/bin/env node
-import { realpathSync } from 'node:fs';
-import { resolve } from 'node:path';
-import { pathToFileURL } from 'node:url';
+import { existsSync, readFileSync, realpathSync } from 'node:fs';
+import { dirname, join, resolve } from 'node:path';
+import { fileURLToPath, pathToFileURL } from 'node:url';
 import { formatContext } from './format.js';
 import { redactDeep, redactSafe } from '../core/security/redactor.js';
 import { getUserPaths } from '../config/paths.js';
@@ -10,6 +10,21 @@ import { performance } from 'node:perf_hooks';
 
 export interface CliIo { stdout: (text: string) => void; stderr: (text: string) => void }
 export interface CliResult { code: number; data?: unknown; warnings?: string[]; errors?: string[]; status?: string }
+
+// The version comes from the package.json that ships with this code: dist/ (the bundle) or the source tree, one level below it.
+// Read at runtime so `--version` cannot drift from the published package.
+export function packageVersion(start = dirname(fileURLToPath(import.meta.url))): string {
+  for (let dir = start; ; dir = dirname(dir)) {
+    const file = join(dir, 'package.json');
+    if (existsSync(file)) {
+      try {
+        const data = JSON.parse(readFileSync(file, 'utf8')) as { name?: unknown; version?: unknown };
+        if (data.name === '@nishanth1812/cairn' && typeof data.version === 'string') return data.version;
+      } catch { /* keep walking: a damaged or foreign package.json is not this package */ }
+    }
+    if (dirname(dir) === dir) return 'unknown';
+  }
+}
 
 const HELP = `cairn context — local-first code index and task memory for AI coding agents
 
@@ -21,7 +36,7 @@ Commands: init, setup, auto, doctor, onboard, instructions, repos, index, search
           clean, migrate devpulse
 
 Search: cairn context search "<words>" [repo] ranks code by relevance.
-  --exact lists every case-insensitive literal match (file:line; not a regex); --kind function|class|interface|type|method|variable lists definitions (use * for all);
+  --exact lists every case-insensitive literal match (file:line); --regex does the same for a pattern; --path <part> narrows either; --kind function|class|interface|type|method|variable lists definitions (use * for all);
   --refs <symbol> lists import, re-export, call, and module-level usage sites;
   Queries like "class definitions in backend" also return matching symbols;
   --limit N caps the list. Run from a folder of repos to search all of them.
@@ -62,7 +77,7 @@ export async function runCli(argv = process.argv.slice(2), io: CliIo = { stdout:
     : parsed.args[0] && !parsed.args[0].startsWith('-') && !COMMANDS.has(parsed.args[0]) ? ['context', ...parsed.args] : parsed.args;
   const command = commandName(args);
   let result: CliResult;
-  if (args.includes('--version') || args[0] === '--version') result = { code: 0, data: { version: '0.2.0' } };
+  if (args.includes('--version') || args[0] === '--version') result = { code: 0, data: { version: packageVersion() } };
   else if (args.includes('--help') || args.length === 0 || args[0] === 'help') result = { code: 0, data: HELP };
   else if (args[0] === 'hook') result = await (await import('./hookCommand.js')).runHookCommand(args[1]);
   else {
