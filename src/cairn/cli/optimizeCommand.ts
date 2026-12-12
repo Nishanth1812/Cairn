@@ -9,6 +9,7 @@ import { pathToFileURL } from 'node:url';
 import { runAudit, DataError, type AuditHost } from '../optimize/audit.js';
 import { compareReports, type AuditComparison, type TaskOutcome } from '../optimize/compare.js';
 import { hostCoverage } from '../optimize/hosts.js';
+import { selectProjects } from '../optimize/projects.js';
 import { claudeProjectsRoot, listClaudeProjects } from '../optimize/claudeTranscript.js';
 import { codexProjectsRoot, listCodexProjects } from '../optimize/codexTranscript.js';
 import { listOpenCodeSessions, opencodeDatabasePath } from '../optimize/opencodeTranscript.js';
@@ -47,6 +48,7 @@ Global flags: --json --quiet --verbose
 Run \`cairn optimize coverage\` for the per-host coverage matrix and its limitations.`;
 
 const HOSTS: AuditHost[] = ['claude-code', 'codex', 'opencode'];
+const HOST_LABELS: Record<AuditHost, string> = { 'claude-code': 'Claude Code', codex: 'Codex', opencode: 'OpenCode' };
 
 class OptimizeError extends Error { constructor(message: string, readonly exitCode: number, readonly status: string) { super(message); } }
 
@@ -250,11 +252,10 @@ export async function runOptimize(argv: string[]): Promise<number> {
         throw new DataError(`${host} session metadata could not be listed: ${error instanceof Error ? error.message : String(error)}`);
       }
       if (!listed.length) throw new DataError(`No ${host} sessions were found.`);
-      const projects = [...new Set(listed.map((session) => session.project))];
-      if (project && !projects.includes(project)) {
-        throw new DataError(`No ${host} project exactly matches "${project}". Available projects: ${projects.join(', ') || 'none'}`);
-      }
-      const matching = (project ? listed.filter((session) => session.project === project) : listed)
+      // Same project selection as `audit --project`: an exact name or directory path, or a unique suffix.
+      const projectNames = [...new Set(listed.map((session) => session.project))];
+      const selectedProjects = project === undefined ? undefined : new Set(selectProjects(projectNames.map((name) => ({ project: name })), project, HOST_LABELS[host], host !== 'claude-code').map((entry) => entry.project));
+      const matching = (selectedProjects ? listed.filter((session) => selectedProjects.has(session.project)) : listed)
         .sort((a, b) => (b.endedAt ?? b.startedAt ?? '').localeCompare(a.endedAt ?? a.startedAt ?? '') || a.project.localeCompare(b.project) || a.sessionId.localeCompare(b.sessionId));
       const sessions = matching.slice(0, limit);
       const data = { host, project: project ?? null, total: matching.length, listed: sessions.length, truncated: sessions.length < matching.length, liveness: 'unknown', sessions };
