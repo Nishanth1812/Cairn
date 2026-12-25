@@ -14,6 +14,8 @@ export function getStats(db: Database.Database, since?: string) {
   const weftCalls = sum(WEFT_TOOLS, 'calls'), nativeCalls = sum(NATIVE_TOOLS, 'calls');
   const hook = byTool.get('hook_prompt');
   const quality = qualityStats(db, since);
+  // Reads are only recorded by the optional per-tool hook; without them a 0% follow-through means nothing.
+  const readsObserved = sum(['Read', 'Read-whole'], 'calls') > 0;
   return {
     // Native sweep counts only exist when the optional per-tool hook was enabled; zero is not evidence that no sweeps happened.
     adoption: { percent: nativeCalls ? Math.round(100 * weftCalls / (weftCalls + nativeCalls)) : null, weftCalls, nativeCalls: nativeCalls || null, nativeCallsObserved: nativeCalls > 0 },
@@ -25,7 +27,7 @@ export function getStats(db: Database.Database, since?: string) {
       lookups: weftCalls > 0 ? 'observed' : 'none',
       nativeSweeps: nativeCalls > 0 ? 'observed' : 'not-observed',
       fallbackPercent: nativeCalls > 0 && quality.fallbackPercent !== null ? 'measured' : 'not-measured',
-      followThroughPercent: quality.followThroughPercent !== null ? 'measured' : 'not-measured',
+      followThroughPercent: readsObserved && quality.followThroughPercent !== null ? 'measured' : 'not-measured',
     },
     byRepo: db.prepare(`SELECT r.display_name AS repo, COUNT(*) AS lookups, COALESCE(SUM(t.returned_tokens), 0) AS returned FROM tool_calls t JOIN repositories r ON r.id = t.repo_id
       WHERE t.tool IN ('search','context') AND (? IS NULL OR t.observed_at>=?) GROUP BY r.id ORDER BY lookups DESC LIMIT 10`).all(since ?? null, since ?? null) as { repo: string; lookups: number; returned: number }[],

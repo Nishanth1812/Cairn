@@ -67,3 +67,25 @@ test('subagent reads and sweeps under the parent session key count toward follow
   assert.ok(quality.followThroughPercent > 0, `expected subagent Read to count as follow-through, got ${quality.followThroughPercent}`);
   assert.ok(quality.fallbackPercent > 0, `expected subagent Grep to count as fallback, got ${quality.fallbackPercent}`);
 });
+
+test('without Read events the printed numbers say what is missing instead of showing 0%', () => {
+  const state = mkdtempSync(join(tmpdir(), 'cairn-state-'));
+  const only = { ...inSession, WEFT_STATE_DIR: state, CLAUDE_CODE_SESSION_ID: 'bare' };
+  const text = () => spawnSync('node', ['--no-warnings', BIN, 'stats'], { cwd: repo, env: only, encoding: 'utf8' }).stdout;
+  const hook = (tool_name, tool_input) => spawnSync('node', ['--no-warnings', BIN, 'hook', 'pre-tool-use'], { cwd: repo, env: only, encoding: 'utf8', input: JSON.stringify({ session_id: 'bare', cwd: repo, tool_name, tool_input }) });
+  try {
+    cli(['init'], only);
+    cli(['search', 'computeInvoiceTotal'], only); // a lookup that returned files
+    assert.match(text(), /Read a returned file after a lookup: n\/a \(needs --tool-hints\)/);
+    assert.match(text(), /Fell back to a sweep after a lookup: n\/a \(needs --tool-hints\)/);
+    assert.equal(cli(['stats'], only).observability.followThroughPercent, 'not-measured');
+
+    hook('Read', { file_path: join(repo, 'src', 'billing.js'), offset: 1, limit: 2 });
+    assert.match(text(), /Read a returned file after a lookup: 100%/);
+    assert.match(text(), /Fell back to a sweep after a lookup: n\/a \(needs --tool-hints\)/, 'no sweep observed yet');
+    assert.equal(cli(['stats'], only).observability.followThroughPercent, 'measured');
+
+    hook('Grep', { pattern: 'computeInvoiceTotal' });
+    assert.match(text(), /Fell back to a sweep after a lookup: 100%/);
+  } finally { rmSync(state, { recursive: true, force: true, maxRetries: 30, retryDelay: 200 }); }
+});

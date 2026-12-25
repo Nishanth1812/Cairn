@@ -527,8 +527,8 @@ export async function runCommand(args: string[], compactOutput = false): Promise
         ? `Adoption: ${stats.adoption.percent == null ? 'incomplete (native sweep counts require --tool-hints)' : `${stats.adoption.percent}%`} of observed lookups through Cairn Context (${stats.adoption.weftCalls} search/context, ${stats.adoption.nativeCalls ?? 'unavailable'} Grep/Glob/Bash search/whole-file Read)
 Cairn Context returned: ${stats.toolTokens.returned} tokens
 Prompt hook: ${stats.promptHook.injections} injections, ${stats.promptHook.returned} tokens
-Read a returned file after a lookup: ${stats.quality.followThroughPercent == null ? 'n/a (no lookups with recorded paths yet)' : `${stats.quality.followThroughPercent}%`}
-Fell back to a sweep after a lookup: ${stats.quality.fallbackPercent == null ? 'n/a' : `${stats.quality.fallbackPercent}%`}; feedback filed: ${stats.quality.feedback.miss} miss, ${stats.quality.feedback.bad_output} bad output, ${stats.quality.feedback.error} error`
+Read a returned file after a lookup: ${stats.observability.followThroughPercent === 'measured' ? `${stats.quality.followThroughPercent}%` : 'n/a (needs --tool-hints)'}
+Fell back to a sweep after a lookup: ${stats.observability.fallbackPercent === 'measured' ? `${stats.quality.fallbackPercent}%` : 'n/a (needs --tool-hints)'}; feedback filed: ${stats.quality.feedback.miss} miss, ${stats.quality.feedback.bad_output} bad output, ${stats.quality.feedback.error} error`
         : stats };
     } finally { db.close(); }
   }
