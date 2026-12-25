@@ -1,6 +1,6 @@
 // Black-box tests for what the session-start and prompt hooks put into the agent's context.
 import assert from 'node:assert/strict';
-import { execFileSync, spawnSync } from 'node:child_process';
+import { execFileSync } from 'node:child_process';
 import { mkdirSync, writeFileSync } from 'node:fs';
 import { join } from 'node:path';
 import { after, before, test } from 'node:test';
@@ -74,7 +74,7 @@ test('a renamed then edited file and a merge conflict give the same state as the
   git(conflicted, 'checkout', '-q', 'main');
   writeFileSync(join(conflicted, 'a.js'), 'ours\n');
   git(conflicted, 'commit', '-q', '-am', 'ours');
-  assert.notEqual(spawnSync('git', ['merge', 'other'], { cwd: conflicted }).status, 0);
+  assert.throws(() => git(conflicted, 'merge', 'other'), { stdout: /CONFLICT/ });
   checkpoint(conflicted);
   assert.match(sessionStart(conflicted), /dirty: 1 files/);
   assert.doesNotMatch(sessionStart(conflicted), /\(stale\)/);
