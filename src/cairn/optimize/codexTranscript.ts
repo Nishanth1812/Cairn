@@ -26,7 +26,7 @@ import { createReadStream } from 'node:fs';
 import { readdir, stat } from 'node:fs/promises';
 import { join, isAbsolute, resolve } from 'node:path';
 import { createInterface } from 'node:readline';
-import { forEachLine } from './lineReader.js';
+import { forEachLine, MAX_LINE_CHARS } from './lineReader.js';
 import { fingerprint, safeCommandLabel, LARGE_OUTPUT_CHARS, type LargeOutputObservation, type ReadObservation, type SearchObservation } from './observations.js';
 import type { ProjectListing } from './claudeTranscript.js';
 
@@ -260,8 +260,9 @@ export class CodexTranscript {
     // Streamed line by line: reading the whole rollout into one string fails once it passes V8's
     // maximum string length, and the audit would then drop that session as unknown. Read errors
     // propagate: the audit reports them, it never retries or writes.
-    await forEachLine(this.file, Number.POSITIVE_INFINITY, (line) => {
-      const text = line?.trim() ?? '';
+    await forEachLine(this.file, MAX_LINE_CHARS, (line) => {
+      if (line === null) { this.lines++; this.malformedLines++; return; }
+      const text = line.trim();
       if (!text) return;
       this.lines++;
       let entry: unknown;
