@@ -8,6 +8,7 @@
 import { existsSync } from 'node:fs';
 import { join } from 'node:path';
 import { codexHome } from './codexTranscript.js';
+import { opencodeDataRoot, opencodeDatabasePath } from './opencodeTranscript.js';
 
 export type HostId = 'claude-code' | 'codex' | 'opencode';
 export type CoverageStatus = 'observable' | 'estimated' | 'unavailable';
@@ -33,7 +34,7 @@ function codexInstalled(home: string): boolean {
   return existsSync(codexHome(home));
 }
 function opencodeInstalled(home: string): boolean {
-  return existsSync(join(home, '.config', 'opencode')) || existsSync(join(home, '.local', 'share', 'opencode'));
+  return [join(home, '.config', 'opencode'), opencodeDataRoot({ home }), opencodeDatabasePath({ home })].some((path) => existsSync(path));
 }
 
 export function hostCoverage(home: string): HostInventory[] {
@@ -81,7 +82,7 @@ export function hostCoverage(home: string): HostInventory[] {
       label: 'OpenCode',
       appType: 'local open-source assistant with configurable providers',
       orchestration: 'local storage plus provider-remote model calls; provider behavior varies per configuration',
-      dataRoot: join(home, '.local', 'share', 'opencode'),
+      dataRoot: opencodeDataRoot({ home }),
       installed: opencodeInstalled(home),
       detection: 'checks for ~/.config/opencode or ~/.local/share/opencode (XDG_DATA_HOME and OPENCODE_DB override the directory and file)',
       reader: 'implemented',

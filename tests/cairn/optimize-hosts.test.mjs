@@ -186,3 +186,26 @@ test('consent names the exact data location for each host; missing data errors c
     assert.match(run.stderr, /No Codex local data found/);
   } finally { rmSync(empty, { recursive: true, force: true }); }
 });
+
+test('coverage follows XDG_DATA_HOME and OPENCODE_DB, and reports nothing installed when neither exists', () => {
+  const home = mkdtempSync(join(tmpdir(), 'cairn-hosts-empty-'));
+  const data = mkdtempSync(join(tmpdir(), 'cairn-hosts-xdg-'));
+  const opencode = (env) => {
+    const run = spawnSync(process.execPath, [bin, 'optimize', 'coverage', '--home', home, '--json'], { encoding: 'utf8', env: { ...process.env, XDG_DATA_HOME: '', OPENCODE_DB: '', ...env } });
+    assert.equal(run.status, 0, run.stderr);
+    return JSON.parse(run.stdout).data.hosts.find((host) => host.id === 'opencode');
+  };
+  try {
+    assert.equal(opencode({}).installed, false);
+    assert.equal(opencode({}).dataRoot, join(home, '.local', 'share', 'opencode'));
+    mkdirSync(join(data, 'opencode'));
+    const moved = opencode({ XDG_DATA_HOME: data });
+    assert.equal(moved.installed, true);
+    assert.equal(moved.dataRoot, join(data, 'opencode'));
+    writeFileSync(join(data, 'custom.db'), '');
+    assert.equal(opencode({ OPENCODE_DB: join(data, 'custom.db') }).installed, true);
+    assert.equal(opencode({ OPENCODE_DB: join(data, 'absent.db') }).installed, false);
+  } finally {
+    for (const dir of [home, data]) rmSync(dir, { recursive: true, force: true });
+  }
+});
