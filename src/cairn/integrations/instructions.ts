@@ -1,6 +1,5 @@
-import { randomUUID } from 'node:crypto';
-import { mkdir, readFile, rename, rm, writeFile } from 'node:fs/promises';
-import { dirname, join } from 'node:path';
+import { readFile } from 'node:fs/promises';
+import { writeAtomic } from '../core/atomicWrite.js';
 
 export const BEGIN_MANAGED_BLOCK = '<!-- BEGIN WEFT MANAGED BLOCK -->';
 export const END_MANAGED_BLOCK = '<!-- END WEFT MANAGED BLOCK -->';
@@ -28,12 +27,7 @@ export async function syncInstructions(targetPath: string, managedContent: strin
     content = original ? `${original}${original.endsWith('\n') ? '' : '\n'}${block}\n` : `${block}\n`;
   }
   const modified = content !== original;
-  if (modified && !dryRun) {
-    await mkdir(dirname(targetPath), { recursive: true });
-    const temporary = join(dirname(targetPath), `.${randomUUID()}.tmp`);
-    try { await writeFile(temporary, content, { encoding: 'utf8', flag: 'wx' }); await rename(temporary, targetPath); }
-    finally { await rm(temporary, { force: true }); }
-  }
+  if (modified && !dryRun) await writeAtomic(targetPath, content);
   return { modified, content };
 }
 

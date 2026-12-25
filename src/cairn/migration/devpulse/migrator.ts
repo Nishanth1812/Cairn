@@ -1,9 +1,10 @@
 import { createHash } from 'node:crypto';
-import { mkdir, readFile, readdir, rename, stat, writeFile } from 'node:fs/promises';
+import { readFile, readdir, stat } from 'node:fs/promises';
 import { homedir } from 'node:os';
-import { basename, dirname, join, resolve } from 'node:path';
+import { basename, join, resolve } from 'node:path';
 import Database from 'better-sqlite3';
 import { getUserPaths } from '../../config/paths.js';
+import { writeAtomic } from '../../core/atomicWrite.js';
 import { redactSafe } from '../../core/security/redactor.js';
 import { saveCheckpoint } from '../../memory/taskManager.js';
 import { openDatabase } from '../../storage/db.js';
@@ -155,14 +156,6 @@ async function readOptional(path: string): Promise<string | undefined> {
 
 async function isDirectory(path: string): Promise<boolean> {
   return stat(path).then((item) => item.isDirectory(), () => false);
-}
-
-/** Writes via a temporary file and rename so a reader never sees a half-written file. */
-async function writeAtomic(path: string, content: string): Promise<void> {
-  await mkdir(dirname(path), { recursive: true });
-  const temporary = `${path}.${process.pid}.tmp`;
-  await writeFile(temporary, content, 'utf8');
-  await rename(temporary, path);
 }
 
 /**

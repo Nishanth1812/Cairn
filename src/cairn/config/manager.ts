@@ -1,7 +1,7 @@
-import { randomUUID } from 'node:crypto';
-import { copyFile, mkdir, readFile, rename, rm, writeFile } from 'node:fs/promises';
+import { copyFile, mkdir, readFile } from 'node:fs/promises';
 import { existsSync } from 'node:fs';
 import { dirname, join } from 'node:path';
+import { writeAtomic } from '../core/atomicWrite.js';
 import { getUserPaths } from './paths.js';
 
 export interface WeftConfig { version: 1; repositories: string[]; autoOnboard: boolean; maxTrackedFiles: number; retentionDays: number }
@@ -40,10 +40,8 @@ export async function loadConfig(path = configPath()): Promise<WeftConfig> {
 export async function saveConfig(config: WeftConfig, path = configPath()): Promise<void> {
   await refuseToReplaceCorruptConfig(path);
   const valid = validateConfig(config);
-  await mkdir(dirname(path), { recursive: true });
-  const temporary = join(dirname(path), `.${randomUUID()}.tmp`);
-  try { await writeFile(temporary, `${JSON.stringify(valid, null, 2)}\n`, { encoding: 'utf8', flag: 'wx' }); await rename(temporary, path); }
-  finally { await rm(temporary, { force: true }); }
+  await mkdir(dirname(path), { recursive: true, mode: 0o700 });
+  await writeAtomic(path, `${JSON.stringify(valid, null, 2)}\n`);
 }
 
 /** An unparseable existing file is copied to `<file>.bad` (kept if one is already there) and the save is refused. */

@@ -5,6 +5,7 @@ import { createHash } from 'node:crypto';
 import { homedir } from 'node:os';
 import { dirname, join, resolve } from 'node:path';
 import { getUserPaths } from '../config/paths.js';
+import { writeAtomic } from '../core/atomicWrite.js';
 import { HOOK_BUSY_TIMEOUT_MS, openDatabase } from '../storage/db.js';
 import { CHECKPOINT_FILE_CAP } from '../storage/maintenance.js';
 import { migrate } from '../storage/migrator.js';
@@ -218,7 +219,7 @@ export async function installClaudeHooks(options: { projectRoot?: string; home?:
   const content = `${JSON.stringify(updated, null, 2)}\n`;
   const before = await readFile(path, 'utf8').catch(() => '');
   const modified = before !== content;
-  if (modified && !options.dryRun) { await mkdir(join(path, '..'), { recursive: true }); const temp = `${path}.${process.pid}.tmp`; await writeFile(temp, content, 'utf8'); await rename(temp, path); }
+  if (modified && !options.dryRun) await writeAtomic(path, content);
   return { path, modified, dryRun: !!options.dryRun };
 }
 
@@ -238,7 +239,7 @@ export async function uninstallClaudeHooks(options: { projectRoot?: string; home
     }).filter((entry) => (entry.hooks ?? []).length);
     if (!hooks[event]?.length) delete hooks[event];
   }
-  if (modified && !options.dryRun) { const temp = `${path}.${process.pid}.tmp`; await writeFile(temp, `${JSON.stringify({ ...settings, hooks }, null, 2)}\n`, 'utf8'); await rename(temp, path); }
+  if (modified && !options.dryRun) await writeAtomic(path, `${JSON.stringify({ ...settings, hooks }, null, 2)}\n`);
   return { path, modified };
 }
 

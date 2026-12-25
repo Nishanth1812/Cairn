@@ -1,5 +1,7 @@
 import { existsSync, realpathSync } from 'node:fs';
+import { readFile } from 'node:fs/promises';
 import { join, resolve } from 'node:path';
+import { writeAtomic } from '../core/atomicWrite.js';
 import { installClaudeHooks, uninstallClaudeHooks } from '../hooks/claude.js';
 import { CLAUDE_CODE_GUIDELINES } from './claude-code/index.js';
 import { CODEX_GUIDELINES } from './codex/index.js';
@@ -32,11 +34,10 @@ export async function setupWeft(options: SetupOptions) {
 }
 
 async function removeManagedInstructions(path: string, dryRun?: boolean) {
-  const { readFile, writeFile, rename, rm, mkdir } = await import('node:fs/promises');
   const original = await readFile(path, 'utf8').catch((error: NodeJS.ErrnoException) => { if (error.code === 'ENOENT') return ''; throw error; });
   const start = original.indexOf(BEGIN_MANAGED_BLOCK), end = original.indexOf(END_MANAGED_BLOCK);
   const content = start >= 0 && end >= start ? original.slice(0, start) + original.slice(end + END_MANAGED_BLOCK.length) : original;
   const modified = content !== original;
-  if (modified && !dryRun) { await mkdir(join(path, '..'), { recursive: true }); const temp = `${path}.${process.pid}.tmp`; try { await writeFile(temp, content); await rename(temp, path); } finally { await rm(temp, { force: true }); } }
+  if (modified && !dryRun) await writeAtomic(path, content);
   return { path, modified };
 }
