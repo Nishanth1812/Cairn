@@ -26,6 +26,23 @@ export function shellInvocation(command: string, platform: NodeJS.Platform = pro
   return { file: '/bin/sh', args: ['-c', command], windowsVerbatimArguments: false };
 }
 
+/**
+ * One word is already a shell command (the caller quoted it). Several words are argv entries that must reach the program unchanged,
+ * so a word with anything the shell would act on is quoted.
+ */
+export function shellCommand(words: string[], platform: NodeJS.Platform = process.platform): string {
+  if (words.length <= 1) return words[0] ?? '';
+  if (platform !== 'win32') return words.map((word) => /^[\w@%+=:,./-]+$/.test(word) ? word : `'${word.replace(/'/g, "'\\''")}'`).join(' ');
+  // cmd.exe reads `&`, `|`, `%` and others even inside quotes once a `"` is escaped for the program, so then every special character gets a caret.
+  const carets = (text: string) => text.replace(/[\s"&|<>()^%!]/g, '^$&');
+  return words.map((word, index) => {
+    if (word && !/[\s"&|<>()^%!;*?`$'{}[\]]/.test(word)) return word;
+    if (index === 0) return `"${word}"`; // the program itself: cmd.exe looks it up without the quotes, and a path cannot hold one
+    const quoted = `"${word.replace(/(\\*)"/g, '$1$1\\"').replace(/(\\+)$/, '$1$1')}"`;
+    return /["&|<>()^%!]/.test(word) ? carets(quoted) : quoted;
+  }).join(' ');
+}
+
 async function changedSnapshot(repoRoot: string): Promise<string[]> {
   const status = await getWorkingTreeStatus(repoRoot).catch(() => ({ staged: [], unstaged: [], untracked: [] }));
   return [...new Set([...status.staged, ...status.unstaged, ...status.untracked])].sort();

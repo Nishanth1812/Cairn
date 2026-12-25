@@ -260,12 +260,15 @@ test('exact search handles non-ASCII case folding and lookup bounds regex scan d
     const buildDir = compileOptimizeModules(['src/cairn/context/lookup.ts']);
     try {
       const { exactMatches } = await importBuilt(buildDir, 'lookup.js');
-      writeFileSync(join(fx.repo, 'src', 'many.ts'), Array.from({ length: 120 }, (_, i) => `export const row${i} = ${i};`).join('\n'));
+      writeFileSync(join(fx.repo, 'src', 'many.ts'), Array.from({ length: 120 }, (_, i) => `export const row${i} = ${i};`).concat('x'.repeat(60)).join('\n'));
       assert.deepEqual(fx.search('row99'), ['src/many.ts']);
       const db = new Database(stateDbPath(fx.home), { readonly: true, fileMustExist: true });
       try {
         const repoId = db.prepare('SELECT id FROM repositories').get().id;
-        assert.throws(() => exactMatches(db, repoId, 'row\\d+', true, -1), /timed out/i);
+        const started = Date.now(); // one exec() call on one line that would backtrack for hours
+        assert.throws(() => exactMatches(db, repoId, '^(x|x)*y', { regex: true, maxMs: 300 }), /timed out after 300ms; simplify the pattern/i);
+        assert.ok(Date.now() - started < 20_000);
+        assert.equal(exactMatches(db, repoId, 'row9\\d+', { regex: true }).length, 10, 'the database stays usable after a timeout');
       } finally { db.close(); }
     } finally { rmSync(buildDir, { recursive: true, force: true }); }
   } finally { fx.cleanup(); }

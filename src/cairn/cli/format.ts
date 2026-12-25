@@ -23,13 +23,16 @@ function matchingLine(item: Location, query: string): string {
   return line.trim().slice(0, 200);
 }
 
+export function formatHit(item: Location, query = ''): string {
+  return `${header(item, query)}\n${matchingLine(item, query)}`;
+}
+
 export function formatSearch(items: Location[], query = ''): string {
   const unique = items.filter((item, index) => !items.slice(0, index).some(previous => previous.path === item.path && previous.startLine <= item.endLine && item.startLine <= previous.endLine));
-  const body = unique.map(item => `${header(item, query)}
-${matchingLine(item, query)}`).join('\n');
+  const body = unique.map(item => formatHit(item, query)).join('\n');
   // A ranked search is lexical: when no hit holds every word, say so and point at the exact tools instead of leaving the agent to sweep.
   const terms = [...new Set(queryTerms(query))];
-  const weak = terms.length >= 3 && !unique.some(item => terms.every(term => item.safeText.toLowerCase().includes(term)));
+  const weak = unique.length > 0 && terms.length >= 3 && !unique.some(item => terms.every(term => item.safeText.toLowerCase().includes(term)));
   return weak ? `${body}
 
 No result contains every word. For literal text use search --exact "<text>"; to list definitions use search --kind function|class|variable "<name>".` : body;

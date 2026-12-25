@@ -20,13 +20,13 @@ export function cliFixture(name, files = {}) {
     return result.stdout;
   };
   const write = (repo, contents) => { for (const [path, text] of Object.entries(contents)) { mkdirSync(dirname(join(repo, path)), { recursive: true }); writeFileSync(join(repo, path), text); } };
-  const addRepo = (repoName, contents) => { const repo = join(root, repoName); mkdirSync(repo); git(repo, 'init', '--quiet', '-b', 'main'); write(repo, contents); return repo; };
+  const addRepo = (repoName, contents) => { const repo = resolve(root, repoName); mkdirSync(repo); git(repo, 'init', '--quiet', '-b', 'main'); write(repo, contents); return repo; };
   const repo = addRepo('repo', files);
   const run = (args, options = {}) => {
     const result = spawnSync(process.execPath, ['--no-warnings', CLI, ...args], { cwd: options.cwd ?? repo, env: { ...env, ...options.env }, encoding: 'utf8', input: options.input ?? '' });
     return { code: result.status, out: result.stdout, err: result.stderr };
   };
-  const json = (args, options) => { const result = run([...args, '--json'], options); try { return JSON.parse(result.out); } catch { throw new Error(`not JSON: ${result.out}${result.err}`); } };
+  const json = (args, options) => { const result = run(['--json', ...args], options); try { return JSON.parse(result.out); } catch { throw new Error(`not JSON: ${result.out}${result.err}`); } };
   const withDb = (action) => { const db = new Database(stateDbPath(home)); try { return action(db); } finally { db.close(); } };
   return {
     root, repo, home, env, run, json, withDb, addRepo,

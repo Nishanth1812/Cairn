@@ -47,7 +47,8 @@ const COMMANDS = new Set(['init', 'setup', 'auto', 'doctor', 'hook', 'hooks', 'o
 
 function parseGlobal(args: string[]): { args: string[]; json: boolean; quiet: boolean; verbose: boolean } {
   const result = { args: [] as string[], json: false, quiet: false, verbose: false };
-  for (const arg of args) {
+  for (const [index, arg] of args.entries()) {
+    if (arg === '--') { result.args.push(...args.slice(index)); break; } // the rest is a command or query text, not options
     if (arg === '--json') result.json = true;
     else if (arg === '--quiet') result.quiet = true;
     else if (arg === '--verbose') result.verbose = true;
@@ -72,13 +73,14 @@ export async function runCli(argv = process.argv.slice(2), io: CliIo = { stdout:
       io.stderr(`CAIRN_TIMING node_startup=${boot.toFixed(1)}ms\n`);
     }
   }
-  const parsed = parseGlobal(argv);
-  const args = parsed.args[0] === '--' ? ['context', ...parsed.args.slice(1)]
-    : parsed.args[0] && !parsed.args[0].startsWith('-') && !COMMANDS.has(parsed.args[0]) ? ['context', ...parsed.args] : parsed.args;
-  const command = commandName(args);
+  // A leading `--` only says that the next word is a query, not a command name; options may still follow it.
+  const parsed = parseGlobal(argv[0] === '--' ? ['context', ...argv.slice(1)] : argv);
+  const args = parsed.args[0] && !parsed.args[0].startsWith('-') && !COMMANDS.has(parsed.args[0]) ? ['context', ...parsed.args] : parsed.args;
+  const separator = args.indexOf('--'), options = separator < 0 ? args : args.slice(0, separator);
+  const command = commandName(options);
   let result: CliResult;
-  if (args.includes('--version') || args[0] === '--version') result = { code: 0, data: { version: packageVersion() } };
-  else if (args.includes('--help') || args.length === 0 || args[0] === 'help') result = { code: 0, data: HELP };
+  if (options.includes('--version')) result = { code: 0, data: { version: packageVersion() } };
+  else if (options.includes('--help') || args.length === 0 || args[0] === 'help') result = { code: 0, data: HELP };
   else if (args[0] === 'hook') result = await (await import('./hookCommand.js')).runHookCommand(args[1]);
   else {
     try {
@@ -98,17 +100,17 @@ export async function runCli(argv = process.argv.slice(2), io: CliIo = { stdout:
   if (parsed.json) {
     const status = result.status ?? (result.code === 0 ? 'success' : result.code === 4 ? 'partial' : result.code === 5 ? 'cancelled' : result.code === 6 ? 'integrity_violation' : result.code === 3 ? 'missing_resource' : result.code === 2 ? 'invalid_arguments' : 'error');
     io.stdout(`${JSON.stringify(redactDeep({ schema_version: 1, command, ok: result.code === 0, status, data: result.data ?? null, warnings: result.warnings ?? [], errors: result.errors ?? [] }))}\n`);
-  } else if (result.code !== 0) {
-    for (const warning of result.warnings ?? []) if (!parsed.quiet) io.stderr(`Warning: ${redactSafe(warning)}\n`);
-    for (const error of result.errors ?? []) io.stderr(`Error: ${redactSafe(error)}\n`);
-  } else if (!parsed.quiet) {
-    if (typeof result.data === 'string') io.stdout(`${redactSafe(result.data)}\n`);
-    else if (command === 'context' && result.data && typeof result.data === 'object' && 'items' in result.data) {
-      const context = result.data as { items: Parameters<typeof formatContext>[0]; query?: string };
-      io.stdout(`${redactSafe(formatContext(context.items, context.query))}\n`);
+  } else {
+    if (!parsed.quiet) {
+      if (typeof result.data === 'string') io.stdout(`${redactSafe(result.data)}\n`);
+      else if (command === 'context' && result.data && typeof result.data === 'object' && 'items' in result.data) {
+        const context = result.data as { items: Parameters<typeof formatContext>[0]; query?: string };
+        io.stdout(`${redactSafe(formatContext(context.items, context.query) || 'No matches.')}\n`);
+      }
+      else if (result.data !== undefined) io.stdout(`${redactSafe(JSON.stringify(result.data, null, 2))}\n`);
+      for (const warning of result.warnings ?? []) io.stderr(`Warning: ${redactSafe(warning)}\n`);
     }
-    else if (result.data !== undefined) io.stdout(`${redactSafe(JSON.stringify(result.data, null, 2))}\n`);
-    for (const warning of result.warnings ?? []) io.stderr(`Warning: ${redactSafe(warning)}\n`);
+    for (const error of result.errors ?? []) io.stderr(`Error: ${redactSafe(error)}\n`);
   }
   return result.code;
 }
