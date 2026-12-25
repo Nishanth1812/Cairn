@@ -294,3 +294,11 @@ function checkpointPayloads(repoPath, title) {
 function readdirSafe(dir) {
   try { return readdirSync(dir); } catch { return []; }
 }
+
+test('a note with an upper-case .MD extension still finds its repo, and one with no repo is reported', () => {
+  const api = project('upper', 'api');
+  const dir = source({ 'config.toml': `[[repositories]]\npath = "${tomlPath(api)}"\n`, 'notes/api.MD': 'Upper case note\n', 'notes/nobody.Md': 'No home\n' });
+  const report = migrate(dir);
+  assert.equal(noteTask(api, 'Imported DevPulse note: api').length, 1, JSON.stringify(report.warnings));
+  assert.match(report.warnings.join('\n'), /Note nobody\.Md was not imported: no registered repository is named nobody\./);
+});

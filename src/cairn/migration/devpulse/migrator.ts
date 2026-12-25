@@ -251,7 +251,7 @@ export async function migrateDevPulse(options: { sourcePath?: string; dryRun?: b
       }
 
       for (const note of notes) {
-        const title = basename(note.file, '.md');
+        const title = note.file.replace(/\.md$/i, '');
         const stem = title.toLowerCase();
         // Display names are unique, so an exact match wins. The DevPulse name is only a fallback, which keeps
         // a rerun (where registered repos only know their display names) consistent with the first run.
