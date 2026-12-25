@@ -24,6 +24,15 @@ const wellKnownTokens = [
   ['stripe-secret-key', `sk_live_${body(24)}`],
   ['aws-access-key', `AKIA${body(16, 'ABCDEFGHIJKLMNOPQRSTUVWXYZ0123456789')}`],
   ['google-api-key', `AIza${body(35)}`],
+  ['aws-access-key', `ASIA${body(16, 'ABCDEFGHIJKLMNOPQRSTUVWXYZ0123456789')}`],
+  ['slack-token', `xapp-1-${body(30)}`],
+  ['stripe-secret-key', `sk_test_${body(24)}`],
+  ['gitlab-token', `glrt-${body(24)}`],
+  ['webhook-secret', `whsec_${body(32)}`],
+  ['huggingface-token', `hf_${body(34)}`],
+  ['pypi-token', `pypi-${body(60)}`],
+  ['docker-token', `dckr_pat_${body(27)}`],
+  ['age-secret-key', `AGE-SECRET-KEY-1${body(58, 'QPZRY9X8GF2TVDW0S3JN54KHCE6MUA7L')}`],
 ];
 
 for (const [type, token] of wellKnownTokens) {
@@ -65,6 +74,12 @@ const codeExpressions = [
   'const secret = process.env.APP_SECRET || defaultSecretName;',
   'const token = accessTokenProvider2Factory.create();',
   'export const token = createToken(user.id);',
+  'const bypass = "yes"; const compass = "north";',
+  "const kind = current ? 'token' : name;\nconst other = 'x';",
+  "const secret = '\nnot closed on this line';",
+  'const pwd = process.cwd();',
+  'const privateKeyPath = resolvePrivateKeyPath(home);',
+  'checksum = 5d41402abc4b2a76b9719d911017c592',
 ];
 
 for (const line of codeExpressions) {
@@ -81,6 +96,13 @@ const credentialAssignments = [
   ['JSON key with quoted value', '{"token": "Zk9x2Lm7Qp4Rs8Tv1Wy6Bn3Hc5Jd0Fg"}', 'Zk9x2Lm7Qp4Rs8Tv1Wy6Bn3Hc5Jd0Fg'],
   ['JSON password', '{"password": "hunter2-correct-horse"}', 'hunter2-correct-horse'],
   ['YAML style single quotes', "secret: 'Zk9x2Lm7Qp4Rs8Tv1Wy6Bn3Hc5Jd0Fg'", 'Zk9x2Lm7Qp4Rs8Tv1Wy6Bn3Hc5Jd0Fg'],
+  ['hex private key', `PRIVATE_KEY=0x${'4c0883a69102937d'.repeat(4)}`, '4c0883a69102937d'],
+  ['hex encryption key', `ENCRYPTION_KEY=${'9f86d081884c7d65'.repeat(4)}`, '9f86d081884c7d65'],
+  ['name ending in KEY after SECRET', 'SECRET_KEY = "django-insecure-value"', 'django-insecure-value'],
+  ['JWT_SECRET_KEY', "JWT_SECRET_KEY: 'a-long-signing-value'", 'a-long-signing-value'],
+  ['DB_PASS', 'DB_PASS="tiger-scott-1"', 'tiger-scott-1'],
+  ['passphrase', 'passphrase: "open sesame 1"', 'open sesame 1'],
+  ['pwd', "pwd = 'tiger-scott-2'", 'tiger-scott-2'],
   ['query string password', 'https://example.test/cb?password=Zk9x2Lm7Qp4Rs8Tv1Wy6Bn3Hc5Jd0Fg&x=1', 'Zk9x2Lm7Qp4Rs8Tv1Wy6Bn3Hc5Jd0Fg'],
   ['secret-bearing path with a file extension', 'C:\\repos\\demo\\token=super-secret-canary-987.txt', 'super-secret-canary-987'],
 ];
@@ -105,4 +127,30 @@ test('a connection string with credentials is still redacted after the scheme pa
   const redacted = scanner.redactSecrets('db postgres://user:hunter2@db:5432/app and https://svc:pw@example.test');
   assert.match(redacted, /\[REDACTED_SECRET:connection-string\]/);
   assert.doesNotMatch(redacted, /hunter2|svc:pw/);
+});
+
+const pem = (kind) => `-----BEGIN ${kind}-----\nMIIEabc\nMIIEdef\n-----END ${kind}-----`;
+
+test('a redacted multi-line secret keeps the line numbers of everything after it', () => {
+  for (const kind of ['RSA PRIVATE KEY', 'PRIVATE KEY', 'OPENSSH PRIVATE KEY', 'PGP PRIVATE KEY BLOCK']) {
+    const text = `first\n${pem(kind)}\nlast`;
+    const redacted = scanner.redactSecrets(text);
+    assert.doesNotMatch(redacted, /MIIE/);
+    assert.equal(redacted.split('\n').length, text.split('\n').length, kind);
+    assert.equal(redacted.split('\n').at(-1), 'last');
+  }
+});
+
+test('every key is redacted when several follow each other, and public keys stay readable', () => {
+  const redacted = scanner.redactSecrets(`${pem('PRIVATE KEY')}\nbetween\n${pem('EC PRIVATE KEY')}\n${pem('PUBLIC KEY')}`);
+  assert.equal(redacted.match(/REDACTED_SECRET:pem-private-key/g).length, 2);
+  assert.match(redacted, /between/);
+  assert.match(redacted, /BEGIN PUBLIC KEY/);
+});
+
+test('many BEGIN lines without an END do not slow the scan down', () => {
+  const text = '-----BEGIN PRIVATE KEY-----\n'.repeat(40_000); // took minutes when each BEGIN searched the rest of the text
+  const start = process.cpuUsage();
+  assert.deepEqual(scanner.scanText(text), []);
+  assert.ok(process.cpuUsage(start).user < 3_000_000);
 });

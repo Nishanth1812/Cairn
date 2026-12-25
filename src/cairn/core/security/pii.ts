@@ -1,7 +1,9 @@
 type PIIKind = 'EMAIL' | 'PHONE' | 'SSN';
 
 const piiPatterns: readonly { kind: PIIKind; regex: RegExp }[] = [
-  { kind: 'EMAIL', regex: /(?<![A-Z0-9.!#$%&'*+/=?^_`{|}~-])[A-Z0-9!#$%&'*+/=?^_`{|}~-]+(?:\.[A-Z0-9!#$%&'*+/=?^_`{|}~-]+)*@[A-Z0-9](?:[A-Z0-9-]{0,61}[A-Z0-9])?(?:\.[A-Z0-9](?:[A-Z0-9-]{0,61}[A-Z0-9])?)+\b/gi },
+  // Not addresses: versions (react@18.3.1, checkout@v7.0.1-rc.next), image scales (icon@2x.png), SSH remotes (git@github.com), and
+  // anything after a slash, which is a file path or URL that must stay usable. The last domain label is letters only.
+  { kind: 'EMAIL', regex: /(?<![A-Z0-9.!#$%'*+/^_`{|}~-])(?!git@)[A-Z0-9!#$%'*+^_`{|}~-]+(?:\.[A-Z0-9!#$%'*+^_`{|}~-]+)*@(?!v?\d+(?:\.\d|x\.))(?:[A-Z0-9](?:[A-Z0-9-]{0,61}[A-Z0-9])?\.)+[A-Z]{2,24}(?![A-Z0-9-]|\.\d)/gi },
   { kind: 'PHONE', regex: /(?<!\d)(?:\(\d{3}\)[ -]?\d{3}[-. ]?\d{4}|\d{3}[-. ]\d{3}[-. ]\d{4})(?!\d)/g }, // bare 10-digit runs are token counts, epoch seconds and ids, not phones
   { kind: 'SSN', regex: /\b\d{3}-\d{2}-\d{4}\b/g },
 ];
