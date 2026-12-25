@@ -209,3 +209,25 @@ test('coverage follows XDG_DATA_HOME and OPENCODE_DB, and reports nothing instal
     for (const dir of [home, data]) rmSync(dir, { recursive: true, force: true });
   }
 });
+
+test('the OpenCode session cap and unreadable rows are each reported once', async () => {
+  const Database = (await import('better-sqlite3')).default;
+  const home = mkdtempSync(join(tmpdir(), 'cairn-hosts-once-'));
+  const dir = join(home, '.local', 'share', 'opencode');
+  mkdirSync(dir, { recursive: true });
+  const db = new Database(join(dir, 'opencode.db'));
+  db.exec(`CREATE TABLE session (id TEXT PRIMARY KEY, project_id TEXT, directory TEXT, time_created INTEGER, time_updated INTEGER);
+    CREATE TABLE message (id TEXT PRIMARY KEY, session_id TEXT, time_created INTEGER, data TEXT);
+    CREATE TABLE part (id TEXT PRIMARY KEY, message_id TEXT, session_id TEXT, time_created INTEGER, data TEXT);
+    INSERT INTO session VALUES ('newer', 'p', '/work/demo', 2000, 2000), ('older', 'p', '/work/demo', 1000, 1000);
+    INSERT INTO message VALUES ('m', 'newer', 2000, '{"role":"assistant"}');
+    INSERT INTO part VALUES ('bad', 'm', 'newer', 2000, 'not json');`);
+  db.close();
+  try {
+    const run = spawnSync(process.execPath, [bin, 'optimize', 'audit', '--consent', '--json', '--host', 'opencode', '--sessions', '1', '--home', home], { encoding: 'utf8', env: { ...process.env, XDG_DATA_HOME: '', OPENCODE_DB: '' } });
+    assert.equal(run.status, 0, run.stderr);
+    const { limitations } = JSON.parse(run.stdout).data;
+    assert.equal(limitations.filter((line) => /session cap/.test(line)).length, 1, limitations.join('\n'));
+    assert.equal(limitations.filter((line) => /unparseable/.test(line)).length, 1, limitations.join('\n'));
+  } finally { rmSync(home, { recursive: true, force: true }); }
+});

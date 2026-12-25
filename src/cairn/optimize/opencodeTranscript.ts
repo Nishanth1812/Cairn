@@ -754,9 +754,7 @@ export async function readOpenCodeDatabase(databasePath: string, options: { proj
       }
     }
     const limitations = [...OPENCODE_LIMITATIONS];
-    if (listed.length > selected.length) limitations.push(`${listed.length - selected.length} matching session(s) beyond the ${maxSessions}-session cap were not read.`);
     if (skipped.length) limitations.push(`${skipped.length} session(s) could not be read and are excluded as unknown: ${skipped.map((entry) => `${entry.session} (${entry.reason})`).join('; ')}`);
-    if (malformedRows) limitations.push(`${malformedRows} message/part row(s) were unparseable and excluded from observations.`);
     const empty = sessions.filter((session) => session.yieldedNothing);
     if (empty.length) limitations.push(`${empty.length} session(s) had no message or part rows in the v1 or v2 schema, so their usage and tool observations are unknown, not zero: ${empty.map((session) => session.sessionId).join(', ')}`);
     verify();
