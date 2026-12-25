@@ -85,9 +85,9 @@ async function* chunksOf(text, size) {
 test('a 16 MB single line is split in linear time (the old rescanning splitter took ~1 s; file I/O is excluded)', async () => {
   const line = JSON.stringify({ type: 'user', message: { content: [{ type: 'tool_result', tool_use_id: 'huge1', content: [{ type: 'text', text: 'B'.repeat(16 * 1024 * 1024) }] }] } });
   let delivered = 0;
-  const started = performance.now();
+  const started = process.cpuUsage(); // CPU time, so other work on the machine does not count
   await splitLines(chunksOf(`${line}\n`, 64 * 1024), Number.POSITIVE_INFINITY, (text) => { delivered++; assert.equal(text, line); });
-  const elapsed = performance.now() - started;
+  const elapsed = process.cpuUsage(started).user / 1000;
   assert.equal(delivered, 1);
   assert.ok(elapsed < 1000, `16 MB line split took ${Math.round(elapsed)} ms; the splitter must be linear`);
 });

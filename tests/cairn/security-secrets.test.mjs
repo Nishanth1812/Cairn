@@ -117,9 +117,9 @@ for (const [label, line, value] of credentialAssignments) {
 
 test('scanning a long run of letters or base64 stays linear (no quadratic connection-string backtracking)', () => {
   const blob = `${'a'.repeat(60000)}Qk9+${'b'.repeat(60000)} done`;
-  const started = performance.now();
+  const started = process.cpuUsage(); // CPU time, so other work on the machine does not count
   scanner.redactSecrets(blob);
-  const elapsed = performance.now() - started;
+  const elapsed = process.cpuUsage(started).user / 1000;
   assert.ok(elapsed < 2000, `scan took ${Math.round(elapsed)} ms`);
 });
 

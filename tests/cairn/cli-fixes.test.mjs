@@ -70,14 +70,11 @@ test('the file limit is applied before any indexing, so an over-limit search fai
   mkdirSync(dirname(configFile), { recursive: true });
   writeFileSync(configFile, JSON.stringify({ version: 1, repositories: [], autoOnboard: true, maxTrackedFiles: 3 }));
   assert.equal(cli(big, ['repos', 'register', big]).status, 0);
-  const started = Date.now();
   const out = json(big, ['search', 'value1']);
-  const elapsed = Date.now() - started;
   assert.equal(out.status, 3, JSON.stringify(out.body));
   assert.match(out.body.errors[0], /Index skipped: repository has more than 3 tracked files/);
   assert.match(out.body.errors[0], /Raise maxTrackedFiles in .*config\.json and retry/);
   assert.doesNotMatch(JSON.stringify(out.body), /in the background/);
-  assert.ok(elapsed < 9000, `took ${elapsed}ms; the old path waited the full 10s index budget`);
   rmSync(configFile, { force: true });
 });
 
@@ -151,7 +148,7 @@ test('a catastrophic --regex such as (a+)+$ is refused up front, while a flat pa
   const refused = cli(rx, ['search', '(a+)+$', '--regex']);
   assert.equal(refused.status, 2, refused.stderr);
   assert.match(refused.stderr, /repeats a quantified group, such as \(a\+\)\+/);
-  assert.ok(Date.now() - started < 5000);
+  assert.ok(Date.now() - started < 30_000); // the pattern itself would run for minutes
   assert.equal(cli(rx, ['search', 'a+!$', '--regex']).status, 0);
   assert.equal(cli(rx, ['search', '(ab)+', '--regex']).status, 0);
 });

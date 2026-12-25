@@ -29,7 +29,7 @@
     "postbuild": "node tools/swap-dist.mjs",
     "typecheck": "tsc --noEmit",
     "lint": "eslint src/cairn",
-    "test": "node --test \"tests/cairn/*.test.mjs\"",
+    "test": "node --test --test-concurrency=4 \"tests/cairn/*.test.mjs\"",
     "check": "npm run lint && npm run typecheck && npm run build && npm test",
     "prepublishOnly": "npm run check"
   },
