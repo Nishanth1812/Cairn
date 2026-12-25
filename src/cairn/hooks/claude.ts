@@ -46,7 +46,7 @@ const realGitState: GitState = (() => {
           else if (entry[0] === '1' || entry[0] === '2' || entry[0] === 'u') {
             const x = entry[2] ?? '.', y = entry[3] ?? '.';
             if (x !== '.') staged.push(entry.split(' ').slice(entry[0] === '1' ? 8 : entry[0] === '2' ? 9 : 10).join(' '));
-            if (y !== '.' && x === '.') unstaged.push(entry.split(' ').slice(entry[0] === '1' ? 8 : entry[0] === '2' ? 9 : 10).join(' '));
+            if (y !== '.') unstaged.push(entry.split(' ').slice(entry[0] === '1' ? 8 : entry[0] === '2' ? 9 : 10).join(' '));
             if (entry[0] === '2') i++;
           }
         }
@@ -118,7 +118,7 @@ export async function runSessionStartHook(options: { cwd?: string; stateDir: str
       const fingerprint = computeWorkingTreeFingerprint(status, headId, status.branch);
       const task = latestTask(db, repo.id);
       // Lines are kept in priority order: Repo and the search instruction always stay; under the budget, Files goes first, then Tests, Next, Resume.
-      const lines: Array<{ text: string; dropRank: number }> = [{ text: `Repo ${repo.name} | ${status.branch} | ${status.clean ? 'clean' : `dirty: ${status.staged.length + status.unstaged.length + status.untracked.length} files`}`, dropRank: Infinity }];
+      const lines: Array<{ text: string; dropRank: number }> = [{ text: `Repo ${repo.name} | ${status.branch} | ${status.clean ? 'clean' : `dirty: ${new Set([...status.staged, ...status.unstaged, ...status.untracked]).size} files`}`, dropRank: Infinity }];
       if (task) {
         const resumed = resumeTask(db, task.id, fingerprint);
         const checkpoint = resumed.checkpoint;
