@@ -547,7 +547,8 @@ Fell back to a sweep after a lookup: ${stats.quality.fallbackPercent == null ? '
       const rows = db.prepare(`SELECT g.id FROM index_generations g LEFT JOIN repo_index_state s ON s.repo_id = g.repo_id
         WHERE g.id != COALESCE(s.active_generation, -1) AND (g.status != 'ready' OR datetime(g.completed_at) < datetime('now', '-7 days'))
         AND g.id NOT IN (SELECT id FROM index_generations newer WHERE newer.repo_id = g.repo_id AND newer.status = 'ready' AND newer.id != COALESCE(s.active_generation, -1) ORDER BY newer.id DESC LIMIT 1)`).all() as Array<{ id: number }>;
-      const oldTelemetry = scope === 'all' ? (db.prepare("SELECT (SELECT COUNT(*) FROM tool_calls WHERE datetime(observed_at) < datetime('now', '-90 days')) + (SELECT COUNT(*) FROM usage_events WHERE datetime(observed_at) < datetime('now', '-90 days')) AS count").get() as { count: number }).count : 0;
+      const { retentionDays } = await loadConfig();
+      const oldTelemetry = scope === 'all' ? (db.prepare('SELECT COUNT(*) AS count FROM tool_calls WHERE observed_at < ?').get(new Date(Date.now() - retentionDays * 86_400_000).toISOString()) as { count: number }).count : 0;
       const dryRun = args.includes('--dry-run');
       if (!dryRun && !args.includes('--yes')) fail('Confirmation required; rerun with --yes.', 5);
       let maintenance;
@@ -555,9 +556,8 @@ Fell back to a sweep after a lookup: ${stats.quality.fallbackPercent == null ? '
         const del = db.prepare('DELETE FROM index_generations WHERE id = ?');
         db.transaction(() => {
           for (const row of rows) del.run(row.id);
-          if (scope === 'all') { db.prepare("DELETE FROM tool_calls WHERE datetime(observed_at) < datetime('now', '-90 days')").run(); db.prepare("DELETE FROM usage_events WHERE datetime(observed_at) < datetime('now', '-90 days')").run(); }
         })();
-        if (scope === 'all') maintenance = runMaintenance(db, paths.state, { retentionDays: (await loadConfig()).retentionDays });
+        if (scope === 'all') maintenance = runMaintenance(db, paths.state, { retentionDays });
         db.exec('VACUUM');
       }
       return { code: 0, data: { removed: dryRun ? 0 : rows.length + oldTelemetry, planned: rows.length + oldTelemetry, dryRun, ...(maintenance ? { maintenance } : {}) } };
