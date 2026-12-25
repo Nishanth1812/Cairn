@@ -13,7 +13,7 @@ export function cliFixture(name, files = {}) {
   const root = mkdtempSync(join(base, `${name}-`)), home = join(root, 'home');
   mkdirSync(home);
   const env = { ...process.env, HOME: home, USERPROFILE: home, APPDATA: join(home, 'r'), LOCALAPPDATA: join(home, 'l'), XDG_CONFIG_HOME: join(home, 'c'), XDG_STATE_HOME: join(home, 's'), XDG_CACHE_HOME: join(home, 'k'), CAIRN_INDEX_WAIT_MS: '60000' };
-  for (const key of ['WEFT_STATE_DIR', 'CLAUDE_CODE_SESSION_ID']) delete env[key];
+  for (const key of ['WEFT_STATE_DIR', 'CLAUDE_CODE_SESSION_ID', 'NoDefaultCurrentDirectoryInExePath']) delete env[key];
   const git = (cwd, ...args) => {
     const result = spawnSync('git', ['-c', 'user.name=Test', '-c', 'user.email=test@example.com', '-c', 'core.autocrlf=false', ...args], { cwd, encoding: 'utf8' });
     if (result.status !== 0) throw new Error(`git ${args[0]}: ${result.stderr}`);
