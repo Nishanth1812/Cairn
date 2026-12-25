@@ -7,10 +7,10 @@ import { getUserPaths, normalizeCanonicalPath } from '../config/paths.js';
 import { loadConfig } from '../config/manager.js';
 import { CLI_BUSY_TIMEOUT_MS, openDatabase } from '../storage/db.js';
 import { migrate } from '../storage/migrator.js';
-import { promisify } from 'node:util';
-import { execFile } from 'node:child_process';
+import { runGit } from '../core/gitstate/gitRunner.js';
 
-const run = promisify(execFile);
+// Generous on purpose: this never runs inside a hook, and a busy machine must not make a normal repository look unindexable.
+const FILE_COUNT_TIMEOUT_MS = 15_000;
 
 // Directories that are never a project even when a git repo sits inside them. The home directory itself is one of them,
 // but only by exact match: repos under ~/code are ordinary projects.
@@ -61,11 +61,12 @@ export async function ensureRepoOnboarded(cwd: string, options: { stateDir?: str
 export async function indexWithinLimit(root: string, limit: number, db: ReturnType<typeof openDatabase>, repoId: string) {
   let note: string | null = null;
   try {
-    const { stdout } = await run('git', ['ls-files', '-z'], { cwd: root, timeout: 1500, maxBuffer: 16 * 1024 * 1024, windowsHide: true });
+    const { stdout, stderr, exitCode } = await runGit(root, ['ls-files', '-z'], { timeoutMs: FILE_COUNT_TIMEOUT_MS, maxBufferBytes: 64 * 1024 * 1024 });
+    if (exitCode !== 0) throw new Error(stderr.trim().split('\n')[0] || `git ls-files exited with code ${exitCode}`);
     let count = 0;
     for (const file of stdout.split('\0')) if (file && ++count > limit) break;
     if (count > limit) note = `Index skipped: repository has more than ${limit} tracked files (limit ${limit}).`;
-  } catch { note = 'Index skipped: tracked file count could not be completed within 1.5 seconds.'; }
+  } catch (error) { note = `Index skipped: tracked files could not be counted (${(error as NodeJS.ErrnoException).code === 'ENOENT' ? 'git was not found on PATH' : (error as Error).message}).`; }
   db.prepare('UPDATE repositories SET config_json = json_set(config_json, \'$.weftOnboardingNote\', ?) WHERE id = ?').run(note, repoId);
   return note;
 }
