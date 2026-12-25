@@ -2,7 +2,7 @@ import { existsSync, realpathSync } from 'node:fs';
 import { readFile } from 'node:fs/promises';
 import { join, resolve } from 'node:path';
 import { writeAtomic } from '../core/atomicWrite.js';
-import { installClaudeHooks, uninstallClaudeHooks } from '../hooks/claude.js';
+import { installClaudeHooks, nodeCommand, uninstallClaudeHooks } from '../hooks/claude.js';
 import { CLAUDE_CODE_GUIDELINES } from './claude-code/index.js';
 import { CODEX_GUIDELINES } from './codex/index.js';
 import { findManagedBlock, syncInstructions } from './instructions.js';
@@ -18,7 +18,7 @@ export async function setupWeft(options: SetupOptions) {
     const dir = harness === 'claude-code' ? join(options.home, '.claude') : harness === 'codex' ? join(options.home, '.codex') : join(options.home, '.config', 'opencode');
     if (!existsSync(dir) && harness !== 'claude-code') continue;
     if (harness === 'claude-code') {
-      const bin = options.bin ?? (process.argv[1] ? `node "${realpathSync(resolve(process.argv[1])).replace(/\\/g, '/')}"` : 'cairn context');
+      const bin = options.bin ?? (process.argv[1] ? nodeCommand(realpathSync(resolve(process.argv[1]))) : 'cairn context');
       results.push(options.uninstall || (!options.hooks && !options.toolHints)
         ? await uninstallClaudeHooks({ home: options.home, global: true, dryRun: options.dryRun })
         : await installClaudeHooks({ home: options.home, global: true, dryRun: options.dryRun, bin, toolHints: options.toolHints }));

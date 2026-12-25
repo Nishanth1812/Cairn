@@ -9,4 +9,4 @@ export function syncClaudeInstructions(repoRoot: string, managedContent = CLAUDE
   return syncInstructions(join(repoRoot, 'CLAUDE.md'), managedContent, dryRun);
 }
 
-export { hookSettingsRoot, hookStateDir, installClaudeHooks, runCheckpointHook, runSessionStartHook, uninstallClaudeHooks } from '../../hooks/claude.js';
+export { hookSettingsRoot, hookStateDir, installClaudeHooks, nodeCommand, runCheckpointHook, runSessionStartHook, uninstallClaudeHooks } from '../../hooks/claude.js';

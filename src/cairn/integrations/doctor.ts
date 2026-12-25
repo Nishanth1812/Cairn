@@ -40,7 +40,7 @@ function hookCommand(settings: Record<string, unknown> | undefined): string | un
 
 function hookStatus(command: string | undefined): 'missing' | 'installed' | 'stale' {
   if (!command) return 'missing';
-  const direct = /^\s*node(?:\.exe)?\s+"([^"]+)"/i.exec(command)?.[1];
+  const direct = /^\s*node(?:\.exe)?\s+"((?:\\.|[^"\\])+)"/i.exec(command)?.[1]?.replace(/\\(["$`\\])/g, '$1');
   if (direct) return existsSync(direct) ? 'installed' : 'stale';
   const executable = /^\s*([^\s]+)/.exec(command)?.[1];
   return executable && commandOnPath(executable) ? 'installed' : 'stale';

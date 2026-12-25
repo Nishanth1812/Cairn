@@ -202,6 +202,11 @@ export async function logHookFailure(stateDir: string, error: unknown): Promise<
 }
 
 type Settings = { hooks?: Partial<Record<Event, Array<{ matcher?: string; hooks?: Array<Record<string, unknown>> }>>>; [key: string]: unknown };
+/** `node "<path>"` for a hook command. Hosts run it in a POSIX shell, where `$`, backtick, `"` and `\` stay live inside double quotes. */
+export function nodeCommand(path: string): string {
+  const portable = process.platform === 'win32' ? path.replace(/\\/g, '/') : path;
+  return `node "${portable.replace(/["$`\\]/g, '\\$&')}"`;
+}
 function hookEntry(event: Event, bin: string) { return { matcher: event === 'PreToolUse' ? 'Bash|PowerShell|Grep|Glob|Read' : '', hooks: [{ type: 'command', command: `${bin} hook ${event === 'SessionStart' ? 'session-start' : event === 'UserPromptSubmit' ? 'user-prompt-submit' : event === 'PreToolUse' ? 'pre-tool-use' : event === 'Stop' ? 'stop' : 'pre-compact'} # ${MARKER}` }] }; }
 function isWeftHook(hook: Record<string, unknown>) { return typeof hook.command === 'string' && hook.command.includes(`# ${MARKER}`); }
 type Entry = { matcher?: string; hooks?: Array<Record<string, unknown>> };
