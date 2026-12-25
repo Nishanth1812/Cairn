@@ -68,11 +68,12 @@ export async function checkIntegrations(home: string): Promise<IntegrationCheck[
     checkInstructions(join(home, '.codex', 'AGENTS.md'), CODEX_GUIDELINES),
     checkInstructions(join(home, '.config', 'opencode', 'AGENTS.md'), CODEX_GUIDELINES),
   ]);
-  const instructions: IntegrationCheck[] = instructionChecks.map((result, index) => ({
-    id: ['claude-code instructions', 'codex instructions', 'opencode instructions'][index]!,
-    status: result.matches ? 'installed' : 'missing',
-    ...(!result.matches ? { fix: `cairn context setup --harness ${['claude-code', 'codex', 'opencode'][index]!}` } : {}),
-  }));
+  const instructions: IntegrationCheck[] = instructionChecks.map((result, index) => {
+    const id = ['claude-code instructions', 'codex instructions', 'opencode instructions'][index]!;
+    // setup refuses a file with damaged markers, so suggesting it would only fail: the file needs a hand edit.
+    if (result.damaged) return { id, status: 'conflict', detail: result.diff, fix: 'keep one BEGIN and one END marker in that file, or remove both' };
+    return { id, status: result.matches ? 'installed' : 'missing', ...(!result.matches ? { fix: `cairn context setup --harness ${['claude-code', 'codex', 'opencode'][index]!}` } : {}) };
+  });
   // Hooks are opt-in: no hooks is a normal, healthy install. The status stays `installed`; the detail says what the opt-in adds.
   const hooks: IntegrationCheck = !configuredHook
     ? { id: 'claude-code hooks', status: 'installed', detail: 'hooks not installed (opt-in: add --hooks)' }

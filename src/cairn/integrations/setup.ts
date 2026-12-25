@@ -5,7 +5,7 @@ import { writeAtomic } from '../core/atomicWrite.js';
 import { installClaudeHooks, uninstallClaudeHooks } from '../hooks/claude.js';
 import { CLAUDE_CODE_GUIDELINES } from './claude-code/index.js';
 import { CODEX_GUIDELINES } from './codex/index.js';
-import { BEGIN_MANAGED_BLOCK, END_MANAGED_BLOCK, syncInstructions } from './instructions.js';
+import { findManagedBlock, syncInstructions } from './instructions.js';
 
 export type Harness = 'claude-code' | 'codex' | 'opencode' | 't3';
 export type SetupOptions = { home: string; harnesses?: Harness[]; dryRun?: boolean; uninstall?: boolean; bin?: string; hooks?: boolean; toolHints?: boolean };
@@ -35,8 +35,8 @@ export async function setupWeft(options: SetupOptions) {
 
 async function removeManagedInstructions(path: string, dryRun?: boolean) {
   const original = await readFile(path, 'utf8').catch((error: NodeJS.ErrnoException) => { if (error.code === 'ENOENT') return ''; throw error; });
-  const start = original.indexOf(BEGIN_MANAGED_BLOCK), end = original.indexOf(END_MANAGED_BLOCK);
-  const content = start >= 0 && end >= start ? original.slice(0, start) + original.slice(end + END_MANAGED_BLOCK.length) : original;
+  const found = findManagedBlock(original, path);
+  const content = found ? original.slice(0, found.start) + original.slice(found.end) : original;
   const modified = content !== original;
   if (modified && !dryRun) await writeAtomic(path, content);
   return { path, modified };
