@@ -26,7 +26,7 @@ export function indexWaitBudgetMs(): number {
 type StoreStatements = { file: Database.Statement; symbol: Database.Statement; chunk: Database.Statement; meta: Database.Statement };
 
 // Bump when what is stored per file changes (symbol rules, chunking): refreshIndex then rebuilds every repo on its next lookup.
-export const INDEX_SCHEMA_VERSION = 10;
+export const INDEX_SCHEMA_VERSION = 11;
 
 function saveDirectories(db: Database.Database, generationId: number, directories: DirectorySnapshot[]): void {
   db.prepare('DELETE FROM index_directories WHERE generation_id = ?').run(generationId);
@@ -326,7 +326,7 @@ export function populateReferenceSites(db: Database.Database, generationId: numb
     db.prepare('DELETE FROM reference_sites WHERE file_id = ?').run(file.id);
     const symbols = getSymbols.all(file.id) as Array<{ name: string; kind: string; startLine: number; endLine: number }>;
     const chunks = getChunks.all(file.id) as Array<{ startLine: number; safeText: string }>;
-    for (const site of referenceSites(chunks, symbols, file.path, targetNames)) {
+    for (const site of referenceSites(chunks, symbols, detectLanguage(file.path) ?? '', targetNames)) {
       insert.run(file.id, site.identifier, site.line, site.groupName, site.symbolKind, site.referenceKind, site.specifier ?? null);
     }
   }
