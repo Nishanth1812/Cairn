@@ -65,3 +65,38 @@ test('Windows paths compare case-insensitively while POSIX paths preserve case',
 test('malformed audit reports are rejected instead of treated as zero', () => {
   assert.throws(() => compareReports({ host: 'codex' }, report()), /Baseline is not a valid/i);
 });
+
+const tally = (identicalReReads, repeatedSearches) => ({ project: 'demo', identicalReReads, repeatedSearches });
+const topRows = (count, row) => Array.from({ length: count }, () => ({ ...row }));
+
+test('per-project totals are used over the top-10 rows, and report totals over the per-model sums', () => {
+  const full = (reads, searches, inputTokens) => report({
+    byProject: [tally(reads, searches), tally(1, 1)],
+    opportunities: { repeatedReads: topRows(10, { identicalRepeats: 1 }), repeatedSearches: topRows(10, { calls: 2 }), largeToolOutputs: { count: 0, chars: 0 } },
+    usage: { ...report().usage, totals: { inputTokens, outputTokens: 1, cacheReadTokens: 2, cacheCreationTokens: 3, reasoningTokens: 4 } },
+  });
+  const result = compareReports(full(40, 90, 500), full(20, 30, 200));
+  assert.deepEqual(result.metrics.repeatedReads, { baseline: 41, current: 21, change: -20 });
+  assert.deepEqual(result.metrics.repeatedSearches, { baseline: 91, current: 31, change: -60 });
+  assert.deepEqual(result.metrics.inputTokens, { baseline: 500, current: 200, change: -300 });
+  assert.equal(result.status, 'comparable');
+});
+
+test('an older report with a full page of rows and no per-project totals gets no delta for them', () => {
+  const capped = report({ opportunities: { repeatedReads: topRows(10, { identicalRepeats: 1 }), repeatedSearches: [{ calls: 2 }], largeToolOutputs: { count: 0, chars: 0 } } });
+  const result = compareReports(capped, report({ byProject: [tally(3, 4)] }));
+  assert.equal(result.status, 'partial');
+  assert.deepEqual(result.metrics.repeatedReads, { baseline: 10, current: 3, change: null });
+  assert.deepEqual(result.metrics.repeatedSearches, { baseline: 2, current: 4, change: 2 }, 'a short list is complete');
+  assert.match(result.notes.join(' '), /Baseline report has no per-project totals/);
+  assert.throws(() => compareReports(report(), report({ byProject: [{ project: 'demo' }] })), /invalid byProject\.identicalReReads/);
+});
+
+test('reasoning tokens a report never recorded stay unknown, not zero', () => {
+  const silent = report({ usage: { sessionsWithProviderUsage: 1, sessionsWithoutProviderUsage: 0, byModel: { m: { inputTokens: 1, outputTokens: 1, cacheReadTokens: 0, cacheCreationTokens: 0 } } } });
+  const fromModels = compareReports(silent, report());
+  assert.deepEqual(fromModels.metrics.reasoningTokens, { baseline: null, current: 4, change: null });
+  const withTotals = { ...silent, usage: { ...silent.usage, totals: { inputTokens: 1, outputTokens: 1, cacheReadTokens: 0, cacheCreationTokens: 0 } } };
+  assert.equal(compareReports(withTotals, silent).metrics.reasoningTokens.baseline, null);
+  assert.throws(() => compareReports({ ...silent, usage: { ...silent.usage, totals: {} } }, silent), /invalid usage\.totals\.inputTokens/);
+});
