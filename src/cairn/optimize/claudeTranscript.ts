@@ -6,14 +6,13 @@ import { readdir, stat } from 'node:fs/promises';
 import { createHash } from 'node:crypto';
 import { join } from 'node:path';
 import { fingerprint, identityKey, redactAndClip, redactPath, safeCommandLabel, LARGE_OUTPUT_CHARS, type LargeOutputObservation, type ReadObservation, type SearchObservation, type UsageTotals } from './observations.js';
-import { forEachLine } from './lineReader.js';
+import { forEachLine, MAX_LINE_CHARS } from './lineReader.js';
 
 type JsonObject = Record<string, unknown>;
 
 const isObject = (value: unknown): value is JsonObject => typeof value === 'object' && value !== null && !Array.isArray(value);
 const asString = (value: unknown): string | undefined => typeof value === 'string' ? value : undefined;
 const asCount = (value: unknown): number | undefined => typeof value === 'number' && Number.isSafeInteger(value) && value >= 0 ? value : undefined;
-const MAX_LINE_CHARS = 64 * 1024 * 1024;
 const parseUsage = (usage: JsonObject): UsageTotals | undefined => {
   const inputTokens = asCount(usage.input_tokens);
   const outputTokens = asCount(usage.output_tokens);
@@ -198,14 +197,17 @@ export class ClaudeTranscript {
 
   private absorbAssistant(timestamp: string | undefined, entry: JsonObject, message: JsonObject): void {
     const usage = isObject(message.usage) ? message.usage : undefined;
-    const totals = usage ? parseUsage(usage) : undefined;
+    const parsed = usage ? parseUsage(usage) : undefined;
+    const rawModel = asString(message.model);
+    const synthetic = rawModel !== undefined && /^<synthetic>/i.test(rawModel);
+    // The host's placeholder messages carry all-zero counts: that is no provider usage, not a usage of zero.
+    const totals = synthetic && parsed && Object.values(parsed).every((count) => count === 0) ? undefined : parsed;
     if (totals) {
-      const rawModel = asString(message.model);
       // The host writes some sessions under a placeholder model name (e.g. "<synthetic>"
       // for subagent/hook traffic). Name those explicitly so downstream reports never
       // mistake them for real provider models, and never merge them into a real model row.
       const model = rawModel === undefined ? 'unknown'
-        : /^<synthetic>/i.test(rawModel) ? 'synthetic (host placeholder, no provider usage)'
+        : synthetic ? 'synthetic (host placeholder, no provider usage)'
         : rawModel;
       // One API response can be written as several transcript lines sharing a message.id (and a
       // requestId), each carrying that response's full usage. Summing lines would count it once
