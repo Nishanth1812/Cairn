@@ -264,4 +264,3 @@ export async function uninstallClaudeHooks(options: { projectRoot?: string; home
 
 // The config resolver honours WEFT_STATE_DIR, so hooks and the CLI always share one database.
 export function hookStateDir() { return getUserPaths().state; }
-export function hookSettingsRoot() { return process.cwd(); }

@@ -129,20 +129,6 @@ export function safeCommandLabel(command: string): string {
   return redactAndClip(base || 'command');
 }
 
-// Count the model-visible text in a tool output of any known host shape: a string, content items
-// (`{type: "text", text}`), or an array of either.
-export function textLength(value: unknown): number {
-  if (typeof value === 'string') return value.length;
-  if (Array.isArray(value)) return value.reduce<number>((total, item) => total + textLength(item), 0);
-  if (value && typeof value === 'object') {
-    const record = value as Record<string, unknown>;
-    if (typeof record.text === 'string') return record.text.length;
-    if ('content' in record) return textLength(record.content);
-    return Object.values(record).reduce<number>((total, item) => total + textLength(item), 0);
-  }
-  return value === null || value === undefined ? 0 : String(value).length;
-}
-
 export function addUsage(target: UsageTotals, source: UsageTotals): void {
   target.inputTokens += source.inputTokens;
   target.outputTokens += source.outputTokens;
