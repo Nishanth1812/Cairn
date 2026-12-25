@@ -204,20 +204,30 @@ export async function logHookFailure(stateDir: string, error: unknown): Promise<
 type Settings = { hooks?: Partial<Record<Event, Array<{ matcher?: string; hooks?: Array<Record<string, unknown>> }>>>; [key: string]: unknown };
 function hookEntry(event: Event, bin: string) { return { matcher: event === 'PreToolUse' ? 'Bash|PowerShell|Grep|Glob|Read' : '', hooks: [{ type: 'command', command: `${bin} hook ${event === 'SessionStart' ? 'session-start' : event === 'UserPromptSubmit' ? 'user-prompt-submit' : event === 'PreToolUse' ? 'pre-tool-use' : event === 'Stop' ? 'stop' : 'pre-compact'} # ${MARKER}` }] }; }
 function isWeftHook(hook: Record<string, unknown>) { return typeof hook.command === 'string' && hook.command.includes(`# ${MARKER}`); }
+type Entry = { matcher?: string; hooks?: Array<Record<string, unknown>> };
+// Only an entry that removing Cairn's hook emptied is dropped; anything else, with or without a `hooks` array, is the user's.
+function withoutWeftHooks(entry: Entry): Entry[] {
+  if (!Array.isArray(entry?.hooks)) return [entry];
+  const kept = entry.hooks.filter((hook) => !isWeftHook(hook));
+  return kept.length === entry.hooks.length ? [entry] : kept.length ? [{ ...entry, hooks: kept }] : [];
+}
+/** settings.json without the byte-order mark PowerShell 5 writes (JSON.parse rejects it), or undefined when there is no file. */
+export async function readSettingsText(path: string): Promise<string | undefined> {
+  try { return (await readFile(path, 'utf8')).replace(/^\uFEFF/, ''); }
+  catch (error) { if ((error as NodeJS.ErrnoException).code === 'ENOENT') return undefined; throw error; }
+}
 export async function installClaudeHooks(options: { projectRoot?: string; home?: string; global?: boolean; dryRun?: boolean; bin?: string; toolHints?: boolean } = {}) {
   const path = options.global ? join(options.home ?? homedir(), '.claude', 'settings.json') : join(options.projectRoot ?? process.cwd(), '.claude', 'settings.json');
-  let settings: Settings = {};
-  try { settings = JSON.parse(await readFile(path, 'utf8')) as Settings; } catch (error) { if ((error as NodeJS.ErrnoException).code !== 'ENOENT') throw error; }
+  const before = await readSettingsText(path);
+  const settings = before === undefined ? {} : JSON.parse(before) as Settings;
   const updated: Settings = { ...settings, hooks: { ...settings.hooks } };
   for (const event of EVENTS) {
-    const entries = [...(updated.hooks?.[event] ?? [])];
-    const cleaned = entries.map((entry) => ({ ...entry, hooks: (entry.hooks ?? []).filter((hook) => !isWeftHook(hook)) })).filter((entry) => (entry.hooks ?? []).length);
+    const cleaned = (updated.hooks?.[event] ?? []).flatMap(withoutWeftHooks);
     if (event !== 'PreToolUse' || options.toolHints) cleaned.push(hookEntry(event, options.bin ?? 'cairn context'));
     if (cleaned.length) updated.hooks![event] = cleaned;
     else delete updated.hooks![event];
   }
   const content = `${JSON.stringify(updated, null, 2)}\n`;
-  const before = await readFile(path, 'utf8').catch(() => '');
   const modified = before !== content;
   if (modified && !options.dryRun) await writeAtomic(path, content);
   return { path, modified, dryRun: !!options.dryRun };
@@ -225,21 +235,22 @@ export async function installClaudeHooks(options: { projectRoot?: string; home?:
 
 export async function uninstallClaudeHooks(options: { projectRoot?: string; home?: string; global?: boolean; dryRun?: boolean } = {}) {
   const path = options.global ? join(options.home ?? homedir(), '.claude', 'settings.json') : join(options.projectRoot ?? process.cwd(), '.claude', 'settings.json');
-  let settings: Settings;
-  try { settings = JSON.parse(await readFile(path, 'utf8')) as Settings; }
-  catch (error) { if ((error as NodeJS.ErrnoException).code === 'ENOENT') return { path, modified: false }; throw error; }
+  const before = await readSettingsText(path);
+  if (before === undefined) return { path, modified: false };
+  const settings = JSON.parse(before) as Settings;
   const hooks = { ...settings.hooks };
   let modified = false;
   for (const event of EVENTS) {
     const entries = hooks[event] ?? [];
-    hooks[event] = entries.map((entry) => {
-      const kept = (entry.hooks ?? []).filter((hook) => !isWeftHook(hook));
-      if (kept.length !== (entry.hooks ?? []).length) modified = true;
-      return { ...entry, hooks: kept };
-    }).filter((entry) => (entry.hooks ?? []).length);
-    if (!hooks[event]?.length) delete hooks[event];
+    const cleaned = entries.flatMap(withoutWeftHooks);
+    if (!entries.some((entry, index) => cleaned[index] !== entry)) continue;
+    modified = true;
+    if (cleaned.length) hooks[event] = cleaned;
+    else delete hooks[event];
   }
-  if (modified && !options.dryRun) await writeAtomic(path, `${JSON.stringify({ ...settings, hooks }, null, 2)}\n`);
+  const updated: Settings = { ...settings, hooks };
+  if (!Object.keys(hooks).length) delete updated.hooks;
+  if (modified && !options.dryRun) await writeAtomic(path, `${JSON.stringify(updated, null, 2)}\n`);
   return { path, modified };
 }
 

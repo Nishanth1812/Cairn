@@ -1,6 +1,6 @@
 import { existsSync } from 'node:fs';
-import { readFile } from 'node:fs/promises';
 import { delimiter, join } from 'node:path';
+import { readSettingsText } from '../hooks/claude.js';
 import { CLAUDE_CODE_GUIDELINES } from './claude-code/index.js';
 import { CODEX_GUIDELINES } from './codex/index.js';
 import { checkInstructions } from './instructions.js';
@@ -12,9 +12,12 @@ function commandOnPath(command: string): boolean {
   return (process.env.PATH ?? '').split(delimiter).some((dir) => extensions.some((extension) => existsSync(join(dir, `${command}${extension}`))));
 }
 
-async function jsonFile(path: string): Promise<Record<string, unknown> | undefined> {
-  try { return JSON.parse(await readFile(path, 'utf8')) as Record<string, unknown>; }
-  catch (error) { if ((error as NodeJS.ErrnoException).code === 'ENOENT') return undefined; return undefined; }
+// A missing settings file is healthy; one that cannot be parsed is not. The parser's message is left out: it quotes the file.
+async function jsonFile(path: string): Promise<{ settings?: Record<string, unknown>; problem?: string }> {
+  try {
+    const text = await readSettingsText(path);
+    return { settings: text === undefined ? undefined : JSON.parse(text) as Record<string, unknown> };
+  } catch (error) { return { problem: `${path} ${error instanceof SyntaxError ? 'is not valid JSON' : 'cannot be read'}` }; }
 }
 
 function hookCommand(settings: Record<string, unknown> | undefined): string | undefined {
@@ -54,7 +57,7 @@ function weftHookEvents(settings: Record<string, unknown> | undefined): string[]
 }
 
 export async function checkIntegrations(home: string): Promise<IntegrationCheck[]> {
-  const claude = await jsonFile(join(home, '.claude', 'settings.json'));
+  const { settings: claude, problem } = await jsonFile(join(home, '.claude', 'settings.json'));
   // setup removes Claude hooks unless --hooks is passed, and PreToolUse hints only survive with --tool-hints: the fix must keep what is installed.
   const toolHints = weftHookEvents(claude).includes('PreToolUse');
   const hookFix = `cairn context setup --harness claude-code --hooks${toolHints ? ' --tool-hints' : ''}`;
@@ -77,7 +80,8 @@ export async function checkIntegrations(home: string): Promise<IntegrationCheck[
     return { id, status: result.matches ? 'installed' : 'missing', ...(!result.matches ? { fix } : {}) };
   });
   // Hooks are opt-in: no hooks is a normal, healthy install. The status stays `installed`; the detail says what the opt-in adds.
-  const hooks: IntegrationCheck = !configuredHook
+  const hooks: IntegrationCheck = problem ? { id: 'claude-code hooks', status: 'conflict', detail: problem, fix: 'repair that file, then run cairn context doctor again' }
+    : !configuredHook
     ? { id: 'claude-code hooks', status: 'installed', detail: 'hooks not installed (opt-in: add --hooks)' }
     : claudeHookStatus === 'installed' ? { id: 'claude-code hooks', status: 'installed' }
       : { id: 'claude-code hooks', status: claudeHookStatus, detail: claudeHookStatus === 'stale' ? 'stale command path' : 'hooks partially installed; required hooks are missing', fix: hookFix };
