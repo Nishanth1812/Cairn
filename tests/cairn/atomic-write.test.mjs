@@ -1,6 +1,6 @@
 // Black-box tests: files Cairn saves through a temporary file keep being symlinks (dotfile managers), and the config folder is private.
 import assert from 'node:assert/strict';
-import { lstatSync, mkdirSync, readdirSync, readFileSync, statSync, symlinkSync, writeFileSync } from 'node:fs';
+import { chmodSync, lstatSync, mkdirSync, readdirSync, readFileSync, statSync, symlinkSync, writeFileSync } from 'node:fs';
 import { dirname, join } from 'node:path';
 import { test } from 'node:test';
 import { isolatedHome } from './isolatedHome.mjs';
@@ -83,5 +83,18 @@ test('a missing file is still created, and saving creates a config folder only i
     const setup = cli(['setup', '--harness', 'claude-code']);
     assert.equal(setup.status, 0, setup.stderr);
     assert.match(readFileSync(join(home, '.claude', 'CLAUDE.md'), 'utf8'), /BEGIN WEFT MANAGED BLOCK/);
+  } finally { remove(); }
+});
+
+test('a file only its owner can read stays private when it is saved', { skip: process.platform === 'win32' && 'file modes are not enforced on Windows' }, () => {
+  const { home, cli, remove } = isolatedHome('atomic-mode');
+  try {
+    const settings = join(home, '.claude', 'settings.json');
+    mkdirSync(dirname(settings));
+    writeFileSync(settings, '{}');
+    chmodSync(settings, 0o600);
+    assert.equal(cli(['setup', '--harness', 'claude-code', '--hooks']).status, 0);
+    assert.match(readFileSync(settings, 'utf8'), /# weft-hook/);
+    assert.equal(statSync(settings).mode & 0o777, 0o600);
   } finally { remove(); }
 });

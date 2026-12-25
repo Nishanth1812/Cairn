@@ -1,7 +1,7 @@
 // Black-box tests: damaged managed-block markers never cost the user text. Sync and uninstall refuse, check and doctor report.
 import assert from 'node:assert/strict';
 import { execFileSync } from 'node:child_process';
-import { mkdirSync, readFileSync, writeFileSync } from 'node:fs';
+import { existsSync, mkdirSync, readFileSync, writeFileSync } from 'node:fs';
 import { join } from 'node:path';
 import { after, before, test } from 'node:test';
 import { isolatedHome } from './isolatedHome.mjs';
@@ -64,4 +64,14 @@ test('one block is replaced and removed with the text around it kept; no markers
   assert.equal(readFileSync(claude, 'utf8'), 'before\n\nafter\n');
   assert.equal(cli(['setup', '--harness', 'claude-code', '--uninstall']).status, 0);
   assert.equal(readFileSync(claude, 'utf8'), 'before\n\nafter\n');
+});
+
+test('a damaged file stops setup before any other file is changed', () => {
+  const settings = join(home, '.claude', 'settings.json'), before = existsSync(settings) ? readFileSync(settings, 'utf8') : undefined;
+  mkdirSync(join(home, '.codex'), { recursive: true });
+  writeFileSync(claude, 'clean\n');
+  writeFileSync(join(home, '.codex', 'AGENTS.md'), damaged['a lone BEGIN']);
+  assert.notEqual(cli(['setup', '--harness', 'claude-code,codex', '--hooks']).status, 0);
+  assert.equal(readFileSync(claude, 'utf8'), 'clean\n');
+  assert.equal(existsSync(settings) ? readFileSync(settings, 'utf8') : undefined, before);
 });

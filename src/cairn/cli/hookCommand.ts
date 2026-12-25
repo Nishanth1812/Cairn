@@ -54,11 +54,11 @@ export async function runHookCommand(event: string | undefined): Promise<{ code:
       if (event === 'pre-tool-use') { const { hookStateDir } = await import('../hooks/claude.js'); return (await import('../hooks/prompt.js')).runReadNudge({ stateDir: hookStateDir(), cwd: input.cwd, filePath: input.filePath, path: input.path, pattern: input.pattern, ranged: input.ranged, tool: input.tool, command: input.command, session: input.session }); }
       if (event === 'user-prompt-submit') { const { hookStateDir } = await import('../hooks/claude.js'); return (await import('../hooks/prompt.js')).runPromptHook({ stateDir: hookStateDir(), cwd: input.cwd, prompt: input.prompt ?? '' }); }
       if (event === 'session-start') {
-        const [{ hookStateDir, prefetchGitState, runSessionStartHook }, { ensureRepoOnboarded }, { HOOK_BUSY_TIMEOUT_MS }] = await Promise.all([import('../hooks/claude.js'), import('../onboarding/auto.js'), import('../storage/db.js')]);
+        const [{ hookStateDir, plain, prefetchGitState, runSessionStartHook }, { ensureRepoOnboarded }, { HOOK_BUSY_TIMEOUT_MS }] = await Promise.all([import('../hooks/claude.js'), import('../onboarding/auto.js'), import('../storage/db.js')]);
         prefetchGitState(process.cwd(), hookStateDir());
         // The hook never starts an indexer (spawnIndex: false) and never waits long on the database lock.
         const onboarded = await ensureRepoOnboarded(process.cwd(), { spawnIndex: false, stateDir: hookStateDir(), busyTimeoutMs: HOOK_BUSY_TIMEOUT_MS });
-        if (onboarded.reason === 'not-git') return (await import('../onboarding/workspace.js')).workspaceHint(process.cwd(), hookStateDir());
+        if (onboarded.reason === 'not-git') return plain(await (await import('../onboarding/workspace.js')).workspaceHint(process.cwd(), hookStateDir()), 1000);
         const context = await runSessionStartHook({ stateDir: hookStateDir(), disableDetachedIndex: true });
         // Due at most once a day, and started detached: the hook itself never waits for maintenance.
         (await import('../storage/maintenance.js')).startMaintenanceIfDue(hookStateDir());

@@ -14,6 +14,7 @@ export async function setupWeft(options: SetupOptions) {
   const selected = options.harnesses ?? ['claude-code', 'codex', 'opencode'];
   const harnesses = [...new Set(selected.flatMap((harness) => harness === 't3' ? ['claude-code', 'codex'] : [harness]))] as Harness[];
   const results: unknown[] = [];
+  if (!options.dryRun) await setupWeft({ ...options, dryRun: true }); // a damaged or unreadable file stops setup before anything changes
   for (const harness of harnesses) {
     const dir = harness === 'claude-code' ? join(options.home, '.claude') : harness === 'codex' ? join(options.home, '.codex') : join(options.home, '.config', 'opencode');
     if (!existsSync(dir) && harness !== 'claude-code') continue;
