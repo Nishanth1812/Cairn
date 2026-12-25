@@ -1,6 +1,6 @@
 # Changelog
 
-## Unreleased
+## 0.3.1 (2026-12-25)
 
 The first run after upgrading migrates the state database and indexes each repository once more.
 
