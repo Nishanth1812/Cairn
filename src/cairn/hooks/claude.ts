@@ -95,6 +95,9 @@ function latestTask(db: Database.Database, repoId: string) {
 // The session-start context stays within this many tokens; when it does not fit, the least useful lines go first.
 const CONTEXT_TOKEN_BUDGET = 400;
 
+/** Repo-controlled text goes into the agent's context: control characters and line breaks become a space, and the length is capped. */
+export const plain = (text: string, max: number): string => text.replace(/[\p{Cc}\u2028\u2029]+/gu, ' ').slice(0, max);
+
 export async function runSessionStartHook(options: { cwd?: string; stateDir: string; gitState?: GitState; gitRoot?: (cwd: string) => Promise<string | null>; writeIndexMarker?: boolean; disableDetachedIndex?: boolean; budgetMs?: number }): Promise<string> {
   const result = await runHookSafely(async () => {
     const cwd = resolve(options.cwd ?? process.cwd());
@@ -118,21 +121,21 @@ export async function runSessionStartHook(options: { cwd?: string; stateDir: str
       const fingerprint = computeWorkingTreeFingerprint(status, headId, status.branch);
       const task = latestTask(db, repo.id);
       // Lines are kept in priority order: Repo and the search instruction always stay; under the budget, Files goes first, then Tests, Next, Resume.
-      const lines: Array<{ text: string; dropRank: number }> = [{ text: `Repo ${repo.name} | ${status.branch} | ${status.clean ? 'clean' : `dirty: ${new Set([...status.staged, ...status.unstaged, ...status.untracked]).size} files`}`, dropRank: Infinity }];
+      const lines: Array<{ text: string; dropRank: number }> = [{ text: `Repo ${plain(repo.name, 100)} | branch: ${JSON.stringify(plain(status.branch, 100))} | ${status.clean ? 'clean' : `dirty: ${new Set([...status.staged, ...status.unstaged, ...status.untracked]).size} files`}`, dropRank: Infinity }];
       if (task) {
         const resumed = resumeTask(db, task.id, fingerprint);
         const checkpoint = resumed.checkpoint;
         if (checkpoint) {
-          const objective = (checkpoint.objective || task.title).replace(/\s+/g, ' ').slice(0, 100);
+          const objective = plain((checkpoint.objective || task.title).replace(/\s+/g, ' '), 100);
           lines.push({ text: `Resume: ${redactSafe(objective)}${resumed.isStale ? ' (stale)' : ''}`, dropRank: 3 });
-          if (checkpoint.nextAction) lines.push({ text: `Next: ${redactSafe(checkpoint.nextAction.replace(/\s+/g, ' ').slice(0, 100))}`, dropRank: 2 });
+          if (checkpoint.nextAction) lines.push({ text: `Next: ${redactSafe(plain(checkpoint.nextAction.replace(/\s+/g, ' '), 100))}`, dropRank: 2 });
           const verification = latestVerification(db, task.id);
-          if (verification) lines.push({ text: `Tests: ${verification.exitCode === 0 ? 'passed' : `FAILED (exit ${verification.exitCode})`} ${verification.command.slice(0, 100)}`, dropRank: 1 });
+          if (verification) lines.push({ text: `Tests: ${verification.exitCode === 0 ? 'passed' : `FAILED (exit ${verification.exitCode})`} ${plain(verification.command, 100)}`, dropRank: 1 });
           const checkpointFiles = checkpoint.decisions.flatMap((decision) => {
             try { const parsed = JSON.parse(decision) as { changedFiles?: string[] }; return parsed.changedFiles ?? []; } catch { return []; }
           });
           const files = [...new Set([...status.staged, ...status.unstaged, ...status.untracked, ...checkpointFiles])].slice(0, 3);
-          if (files.length) lines.push({ text: `Files: ${files.join(', ')}`, dropRank: 0 });
+          if (files.length) lines.push({ text: `Files: ${files.map((file) => plain(file, 200)).join(', ')}`, dropRank: 0 });
         }
       }
       lines.push({ text: 'Before any search across files, use `cairn context "<question>"`, or `cairn context search "<term>" --exact|--regex` for every match; then Read with offset and limit.', dropRank: Infinity });
