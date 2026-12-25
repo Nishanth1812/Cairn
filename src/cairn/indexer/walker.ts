@@ -1,4 +1,4 @@
-import { readdir, readFile, stat } from 'node:fs/promises';
+import { lstat, readdir, readFile, stat } from 'node:fs/promises';
 import { extname, join, relative, resolve, sep } from 'node:path';
 import { hashBytes } from '../core/fingerprint/hasher.js';
 import { shouldExcludePath } from '../core/security/paths.js';
@@ -44,46 +44,49 @@ export function sizeSkipReason(path: string, sizeBytes: number): SkipReason | un
   return undefined;
 }
 
+// gitignore globs: `*` and `?` stop at a slash, `**` as a whole path part spans folders, `[a-z]` is a character class, `\` escapes.
 function globRegex(pattern: string): RegExp {
   let regex = '';
   for (let i = 0; i < pattern.length; i++) {
-    const char = pattern[i]!;
-    if (char === '*' && pattern[i + 1] === '*') { regex += '.*'; i++; }
-    else if (char === '*') regex += '[^/]*';
-    else if (char === '?') regex += '[^/]';
-    else regex += char.replace(/[|\\{}()[\]^$+?.]/g, '\\$&');
+    const rest = pattern.slice(i), partStart = i === 0 || pattern[i - 1] === '/';
+    const charClass = /^\[([!^]?)(\]?(?:\\.|[^\]\\])*)\]/.exec(rest);
+    if (partStart && rest.startsWith('**/')) { regex += '(?:.*/)?'; i += 2; }
+    else if (partStart && rest === '**') { regex += '.+'; i++; }
+    else if (rest[0] === '*') { regex += '[^/]*'; while (pattern[i + 1] === '*') i++; }
+    else if (rest[0] === '?') regex += '[^/]';
+    else if (charClass?.[2]) { regex += `(?!/)[${charClass[1] ? '^' : ''}${charClass[2].replace(/^\]/, '\\]').replace(/\[/g, '\\[')}]`; i += charClass[0].length - 1; }
+    else { const char = rest[0] === '\\' && rest[1] ? pattern[++i]! : rest[0]!; regex += char.replace(/[|\\{}()[\]^$+?.*/-]/g, '\\$&'); }
   }
-  return new RegExp(`^${regex}$`);
+  // Git matches ignore rules case-insensitively where the file system is.
+  try { return new RegExp(`^${regex}$`, process.platform === 'linux' ? '' : 'i'); } catch { return /(?!)/; } // a malformed class such as [z-a] matches nothing, as in git
 }
 
-interface IgnoreRule { base: string; pattern: string; negate: boolean; directoryOnly: boolean; anchored: boolean; regex: RegExp }
+interface IgnoreRule { base: string; negate: boolean; directoryOnly: boolean; anchored: boolean; regex: RegExp }
 
 function compileRules(lines: string[], base: string): IgnoreRule[] {
   const result: IgnoreRule[] = [];
-  for (const source of lines) {
-    let pattern = source.trim();
+  for (const line of lines) {
+    let pattern = line.replace(/(?<!\\)[ \t]+$/, '');
     if (!pattern || pattern.startsWith('#')) continue;
     const negate = pattern.startsWith('!');
     if (negate) pattern = pattern.slice(1);
-    if (pattern.startsWith('\\!')) pattern = pattern.slice(1);
     const directoryOnly = pattern.endsWith('/');
-    pattern = pattern.replace(/^\//, '').replace(/\/$/, '');
-    result.push({ base, pattern, negate, directoryOnly, anchored: pattern.includes('/'), regex: globRegex(pattern) });
+    if (directoryOnly) pattern = pattern.slice(0, -1);
+    const anchored = pattern.includes('/'); // a slash at the start or in the middle ties the rule to this folder
+    pattern = pattern.replace(/^\//, '');
+    if (pattern) result.push({ base, negate, directoryOnly, anchored, regex: globRegex(pattern) });
   }
   return result;
 }
 
+/** The last matching rule wins. Parent folders need no check: the walk never enters an ignored one. */
 function ignored(path: string, rules: IgnoreRule[], directory = false): boolean {
   let excluded = false;
   for (const rule of rules) {
+    if (rule.directoryOnly && !directory) continue;
     if (rule.base && !path.startsWith(`${rule.base}/`)) continue;
-    const relativePath = rule.base ? path.slice(rule.base.length + 1) : path;
-    const parts = relativePath.split('/');
-    const candidates = rule.anchored
-      ? rule.directoryOnly ? parts.map((_, index) => parts.slice(0, index + 1).join('/')) : [relativePath]
-      : parts;
-    const matches = candidates.some((part) => rule.regex.test(part) && (!rule.directoryOnly || directory || part !== relativePath || relativePath.includes('/')));
-    if (matches) excluded = !rule.negate;
+    const target = rule.anchored ? path.slice(rule.base ? rule.base.length + 1 : 0) : path.slice(path.lastIndexOf('/') + 1);
+    if (rule.regex.test(target)) excluded = !rule.negate;
   }
   return excluded;
 }
@@ -117,7 +120,7 @@ export async function walkRepository(repoRoot: string, previous: Map<string, Pre
   const visit = async (directory: string, inheritedRules: IgnoreRule[] = []): Promise<void> => {
     const metadata = onDirectory ? await Promise.all([stat(directory).catch(() => null), stat(join(directory, '.gitignore')).catch(() => null)]) : undefined;
     let rules = inheritedRules;
-    try { rules = [...rules, ...compileRules((await readFile(join(directory, '.gitignore'), 'utf8')).split(/\r?\n/), relative(root, directory).split(sep).join('/'))]; } catch { /* no ignore file */ }
+    try { rules = [...rules, ...compileRules((await readFile(join(directory, '.gitignore'), 'utf8')).replace(/^\uFEFF/, '').split(/\r?\n/), relative(root, directory).split(sep).join('/'))]; } catch { /* no ignore file */ }
     let entries;
     try { entries = await readdir(directory, { withFileTypes: true }); } catch { onWarning(); return; }
     if (onDirectory && metadata) onDirectory({ path: relative(root, directory).split(sep).join('/') || '.', mtimeMs: metadata[0] ? Math.round(metadata[0].mtimeMs) : null, ignoreMtimeMs: metadata[1] ? Math.round(metadata[1].mtimeMs) : null, ignoreSize: metadata[1]?.size ?? null });
@@ -148,13 +151,14 @@ async function candidateFor(absolute: string, path: string, cached: PreviousFile
     ...(identity.hash.startsWith('skipped:') ? { skipped: identity.hash.split(':')[1] as SkipReason } : {}),
   });
   let metadata;
-  try { metadata = await stat(absolute); }
+  try { metadata = await lstat(absolute); }
   catch (error) {
     // A file deleted mid-walk is not a failure; any other stat error is, and keeps its previous row.
     if (isMissing(error)) return null;
     onWarning();
     return cached ? reuse(cached) : null;
   }
+  if (!metadata.isFile()) return null; // swapped for a symlink or folder since it was listed
   // Skipped files are reused without reading them again: that is the point of the skip cache.
   if (cached && cached.mtimeMs === Math.round(metadata.mtimeMs) && cached.sizeBytes === metadata.size) return reuse(cached);
   try { return await readCandidate(absolute, path, metadata); }
@@ -180,7 +184,8 @@ export async function readCandidate(absolute: string, path: string, metadata: { 
   if (bySize) return skipped(base, bySize);
   const bytes = await readFile(absolute);
   if (bytes.includes(0)) return skipped(base, 'binary');
-  const source = bytes.toString('utf8').replace(/^﻿/, '');
-  if (source.includes('�')) return skipped(base, 'encoding');
+  let source;
+  // A literal U+FFFD in the text is valid, so only the decoder can tell damaged bytes apart. It also strips a BOM.
+  try { source = new TextDecoder('utf-8', { fatal: true }).decode(bytes); } catch { return skipped(base, 'encoding'); }
   return { ...base, content: containsSecret(source) ? redactSecrets(source) : source, contentHash: hashBytes(bytes) };
 }
