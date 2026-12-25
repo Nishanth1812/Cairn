@@ -23,6 +23,7 @@ test('words after -- are query text, even when they look like options', () => {
   assert.deepEqual(paths(['search', '--exact', '--', '--primary-color']), ['src/style.css']);
   assert.deepEqual(paths(['search', '--exact', '--', '--version']), []);
   assert.match(fx.run(['--', 'widget3', '--quiet']).out, /^$/, 'a leading -- only escapes the command name');
+  assert.equal(fx.json(['--', 'doctor']).command, 'context');
   assert.equal(fx.run(['search', '--exact', '--primary-color']).code, 2);
 });
 

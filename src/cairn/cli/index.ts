@@ -40,6 +40,9 @@ Search: cairn context search "<words>" [repo] ranks code by relevance.
   --refs <symbol> lists import, re-export, call, and module-level usage sites;
   Queries like "class definitions in backend" also return matching symbols;
   --limit N caps the list. Run from a folder of repos to search all of them.
+  Words after -- are searched as text, even when they start with a dash: search --exact -- --primary-color
+
+Verify: cairn context verify [--timeout <seconds>] -- <command> runs a check and records its result (default limit 120 s).
 
 Global flags: --json --quiet --verbose --help --version`;
 
@@ -74,7 +77,8 @@ export async function runCli(argv = process.argv.slice(2), io: CliIo = { stdout:
     }
   }
   // A leading `--` only says that the next word is a query, not a command name; options may still follow it.
-  const parsed = parseGlobal(argv[0] === '--' ? ['context', ...argv.slice(1)] : argv);
+  const first = argv.findIndex((arg) => !['--json', '--quiet', '--verbose'].includes(arg));
+  const parsed = parseGlobal(argv[first] === '--' ? [...argv.slice(0, first), 'context', ...argv.slice(first + 1)] : argv);
   const args = parsed.args[0] && !parsed.args[0].startsWith('-') && !COMMANDS.has(parsed.args[0]) ? ['context', ...parsed.args] : parsed.args;
   const separator = args.indexOf('--'), options = separator < 0 ? args : args.slice(0, separator);
   const command = commandName(options);

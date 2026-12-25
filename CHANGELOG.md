@@ -1,5 +1,46 @@
 # Changelog
 
+## Unreleased
+
+The first run after upgrading migrates the state database and indexes each repository once more.
+
+### Security
+- A `git.exe` inside a repository is no longer run on Windows.
+- More secrets are redacted: hex private and encryption keys, names such as `SECRET_KEY`, `DB_PASS` and `passphrase`, and AWS session, Stripe test, webhook, Hugging Face, PyPI, Docker, Slack app, GitLab runner and age keys. More secret files are never indexed, such as `.envrc`, `.dev.vars`, `*.ppk`, `*.jks`, `*.kdbx`, `kubeconfig` and `appsettings.<name>.json`.
+- Package versions, SSH remotes and paths are no longer masked as emails, and redaction keeps line numbers right.
+- A slow `--regex` pattern is stopped after five seconds. An indexed file replaced by a symlink is dropped, not followed.
+- Repository names, branches and paths are cleaned and shortened before they reach the agent's context. New state and config folders are private to the user.
+
+### Search and indexing
+- Switching branches or committing patches the index instead of rebuilding it, and a rebuild rewrites only its own repository's text.
+- Definitions and references for Ruby, PHP, Kotlin, Swift, Vue and shell, and many forms missed before: typed and private methods, `export default class`, typed arrow functions, `pub(crate)`, Java records and enums, C++ methods.
+- `--refs` no longer lists a definition as a use of itself, no longer labels calls after an import without a semicolon as imports, and finds callers of short names as soon as they are defined.
+- `.gitignore` rules select the same files as git.
+- `--exact` lists every match unless `--budget` is given; `--limit` no longer changes the ranking; an empty result says so.
+- Words after `--` are text, not options. Inside a git checkout, a query word is never taken for a repository name.
+- `clean --scope all` keeps lookups for the configured retention.
+
+### Commands
+- `verify` passes arguments with special characters unchanged, prints the output of a failing command, and accepts `--timeout <seconds>`.
+- `feedback --session` accepts the session id with or without an agent suffix.
+- Registered repositories in a folder are searched when automatic registration is off, and refusals say what to do.
+- `cairn doctor` accepts `--json`, `--repair` and `--help`.
+- Removed the options `--suite`, `--tasks`, `--repeat`, `--keep-data` and `--interactive`, which did nothing.
+- A clean `npm ci` works without a compiler.
+
+### Setup and hooks
+- Symlinked `CLAUDE.md`, `AGENTS.md`, `settings.json` and `config.json` stay symlinks, and saved files keep their permissions.
+- Damaged managed-block markers are refused with an explanation before anything changes; no text is deleted.
+- The fix that `doctor` suggests for instructions no longer removes hooks. A `settings.json` with a byte-order mark works, and a broken one is reported.
+- Installing and removing hooks leaves other entries alone, and hook commands work when Cairn's path contains `$`, a backtick or a quote.
+- Hooks no longer lose their input on a busy machine, and a fresh checkpoint is not called stale after a file is staged and edited again.
+
+### Stats and Optimize
+- `stats` shows `n/a (needs --tool-hints)` instead of 0% when reads were not recorded.
+- `optimize compare` uses full totals and shows unrecorded reasoning tokens as unavailable.
+- `optimize audit --home` reads only the database under that home, and `coverage` honours `XDG_DATA_HOME` and `OPENCODE_DB`.
+- Placeholder sessions, very long Codex lines, duplicate warnings and `.MD` notes are handled correctly.
+
 ## 0.3.0 (2026-12-12)
 
 ### Search, Indexing & Ranking

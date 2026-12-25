@@ -29,7 +29,7 @@ After upgrading, run `cairn context setup` to refresh managed instructions. If y
 ## Use
 
 Run these from any git repo. The first lookup indexes it; later lookups refresh only what changed.
-Normal lookups search the local index instead of rereading every file. To detect edits, each lookup still checks indexed file and directory metadata, so refresh time grows with repository size. Small changes update the active index; large changes or branch switches rebuild it. Automatic onboarding defaults to a limit of 20,000 tracked files.
+Normal lookups search the local index instead of rereading every file. To detect edits, each lookup still checks indexed file and directory metadata, so refresh time grows with repository size. Up to 200 changed files, for example after a branch switch, update the active index; more rebuild it. Automatic onboarding defaults to a limit of 20,000 tracked files.
 
 ```sh
 cairn context "where is auth handled"      # ranked snippets packed to a token budget
@@ -40,13 +40,16 @@ cairn context search --kind function "*"           # definitions by kind
 cairn context search --refs retryRequest           # functions and methods that use a symbol
 cairn context search "billing" --repo myrepo       # target a registered repository
 cairn context search "class definitions in backend" # matching class symbols in the backend path
+cairn context verify -- npm test                   # run a check and record it (--timeout <seconds>, default 120)
 cairn context task start "migrate billing"         # name a long task; checkpoints are saved automatically
 cairn context health                               # stale branches, dirty files
 cairn context stats --since 7d                     # is it helping?
 ```
 
 Add `--json` for machine output. `cairn context --help` lists every command.
-For a query that is also a command name, use `cairn context -- "doctor"`.
+For a query that is also a command name, use `cairn context -- "doctor"`. To search for text that starts with a dash, put it after `--`: `cairn context search --exact -- --primary-color`.
+
+All text files are searchable. Definitions, `--kind` and `--refs` work for TypeScript, JavaScript, Vue, Python, Go, Rust, Java, C, C++, C#, Ruby, PHP, Kotlin, Swift and shell. They are found by pattern, not by a compiler, so unusual formatting can be missed.
 
 ### Audit assistant sessions
 
