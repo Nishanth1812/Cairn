@@ -38,3 +38,39 @@ test('the advice keeps the pre-tool hints when they were installed', () => {
   const out = cli(['doctor']).stdout;
   assert.match(out, /fix: cairn context setup --harness claude-code --hooks --tool-hints/);
 });
+
+// Runs the instructions fix exactly as doctor prints it, then checks what survived.
+function followInstructionsFix() {
+  const claude = join(home, '.claude', 'CLAUDE.md');
+  writeFileSync(claude, readFileSync(claude, 'utf8').replace('BEGIN WEFT MANAGED BLOCK -->\n', 'BEGIN WEFT MANAGED BLOCK -->\ndrifted\n'));
+  const fix = /claude-code instructions: missing; fix: cairn context (setup .*)/.exec(cli(['doctor']).stdout)?.[1];
+  assert.ok(fix, 'doctor offers a fix for drifted instructions');
+  const fixed = cli(fix.trim().split(' '));
+  assert.equal(fixed.status, 0, fixed.stderr);
+  assert.doesNotMatch(readFileSync(claude, 'utf8'), /drifted/);
+  return { fix: fix.trim(), hooks: JSON.parse(readFileSync(settings(), 'utf8')).hooks ?? {} };
+}
+
+test('the fix for drifted instructions keeps the installed hooks and pre-tool hints', () => {
+  rmSync(settings(), { force: true });
+  assert.equal(cli(['setup', '--harness', 'claude-code', '--hooks', '--tool-hints']).status, 0);
+  const { hooks } = followInstructionsFix();
+  for (const event of ['SessionStart', 'UserPromptSubmit', 'PreToolUse', 'Stop', 'PreCompact']) assert.ok(hooks[event], `${event} hook kept`);
+});
+
+test('the fix for drifted instructions keeps hooks without adding hints', () => {
+  rmSync(settings(), { force: true });
+  assert.equal(cli(['setup', '--harness', 'claude-code', '--hooks']).status, 0);
+  const { fix, hooks } = followInstructionsFix();
+  assert.equal(fix, 'setup --harness claude-code --hooks');
+  assert.ok(hooks.Stop && !hooks.PreToolUse);
+});
+
+test('the fix for drifted instructions does not add hooks that were never installed', () => {
+  rmSync(settings(), { force: true });
+  assert.equal(cli(['setup', '--harness', 'claude-code']).status, 0);
+  writeFileSync(settings(), '{}\n');
+  const { fix, hooks } = followInstructionsFix();
+  assert.equal(fix, 'setup --harness claude-code');
+  assert.deepEqual(hooks, {});
+});

@@ -72,7 +72,9 @@ export async function checkIntegrations(home: string): Promise<IntegrationCheck[
     const id = ['claude-code instructions', 'codex instructions', 'opencode instructions'][index]!;
     // setup refuses a file with damaged markers, so suggesting it would only fail: the file needs a hand edit.
     if (result.damaged) return { id, status: 'conflict', detail: result.diff, fix: 'keep one BEGIN and one END marker in that file, or remove both' };
-    return { id, status: result.matches ? 'installed' : 'missing', ...(!result.matches ? { fix: `cairn context setup --harness ${['claude-code', 'codex', 'opencode'][index]!}` } : {}) };
+    // Claude setup without --hooks uninstalls them, so its fix must carry the flags for whatever is installed.
+    const fix = index === 0 && configuredHook ? hookFix : `cairn context setup --harness ${['claude-code', 'codex', 'opencode'][index]!}`;
+    return { id, status: result.matches ? 'installed' : 'missing', ...(!result.matches ? { fix } : {}) };
   });
   // Hooks are opt-in: no hooks is a normal, healthy install. The status stays `installed`; the detail says what the opt-in adds.
   const hooks: IntegrationCheck = !configuredHook
