@@ -27,5 +27,5 @@ if (!cmd || cmd === 'help' || cmd === '--help' || cmd === '-h') console.log(HELP
 else if (cmd === '--version' || cmd === '-v') console.log((await import('../package.json', { with: { type: 'json' } })).default.version);
 else if (cmd === 'context') await enter(CONTEXT, args);
 else if (cmd === 'optimize') await enter(OPTIMIZE, args);
-else if (cmd === 'doctor') await enter(CONTEXT, ['doctor']);
+else if (cmd === 'doctor') await enter(CONTEXT, ['doctor', ...args]);
 else { console.error(`cairn: unknown command "${cmd}"\n\n${HELP}`); process.exitCode = 2; }
