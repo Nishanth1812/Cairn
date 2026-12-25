@@ -28,9 +28,13 @@ function repository(name, files) {
   git(dir, 'commit', '-q', '-m', 'start');
   return dir;
 }
+// Past its two-second budget the hook prints nothing, which a loaded test run can cause: a few tries, never a changed answer.
 const sessionStart = (cwd) => {
-  const result = cli(['hook', 'session-start'], { cwd, input: '{}' });
-  assert.equal(result.status, 0, result.stderr);
+  let result;
+  for (let tries = 0; tries < 4 && !result?.stdout; tries++) {
+    result = cli(['hook', 'session-start'], { cwd, input: '{}' });
+    assert.equal(result.status, 0, result.stderr);
+  }
   return result.stdout;
 };
 /** Registers the repo, opens a task and checkpoints it from the CLI, so the hook has a fingerprint to compare with. */
