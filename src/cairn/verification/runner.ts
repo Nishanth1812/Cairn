@@ -1,5 +1,5 @@
 import { spawn } from 'node:child_process';
-import { getWorkingTreeStatus } from '../core/gitstate/gitRunner.js';
+import { getWorkingTreeStatus, userEnvironment } from '../core/gitstate/gitRunner.js';
 import { redactSafe } from '../core/security/redactor.js';
 
 export interface VerificationRecord {
@@ -36,6 +36,7 @@ function runShell(repoRoot: string, command: string, timeoutMs: number): Promise
     const invocation = shellInvocation(command);
     const child = spawn(invocation.file, invocation.args, {
       cwd: repoRoot,
+      env: userEnvironment(),
       detached: process.platform !== 'win32',
       windowsHide: true,
       windowsVerbatimArguments: invocation.windowsVerbatimArguments,
@@ -57,7 +58,10 @@ function runShell(repoRoot: string, command: string, timeoutMs: number): Promise
     child.stdout?.on('data', append);
     child.stderr?.on('data', append);
     child.once('error', (error) => { output += `\n${error.message}`; finish(127); });
-    child.once('close', (code) => finish(timedOut ? 124 : code ?? 1));
+    child.once('close', (code) => {
+      if (timedOut) output += `\nStopped after ${timeoutMs / 1000} s; allow more with --timeout <seconds>.`;
+      finish(timedOut ? 124 : code ?? 1);
+    });
   });
 }
 
