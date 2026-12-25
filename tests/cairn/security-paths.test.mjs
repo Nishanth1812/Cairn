@@ -58,6 +58,11 @@ const excluded = [
   'deploy\\id_rsa',
   'C:\\repo\\.env',
   '.\\.npmrc',
+  // secrets named by other tools
+  '.envrc', '.env-local', '.env_prod', '.dev.vars', '.dev.vars.production', '.vault-token', '.terraformrc', '.pgpass',
+  'deploy/server.ppk', 'android/release.jks', 'vault.kdbx', 'office.ovpn', 'private.asc', 'AuthKey_ABC.p8',
+  'kubeconfig', 'kubeconfig.yaml', 'prod.kubeconfig', 'local.settings.json', 'api/appsettings.Production.json',
+  'app-firebase-adminsdk-x1.json',
 ];
 
 const allowed = [
@@ -74,7 +79,12 @@ const allowed = [
   'docs/secrets.md',
   'docs/credentials.md',
   'src/env.ts',
-  '.envrc',
+  'src/environment.ts',
+  '.environment.md',
+  'appsettings.json',
+  'wrangler.toml',
+  'src/kubeconfig_loader.go',
+  'docs/firebase-adminsdk.md',
   '.npmrc.md',
   'package.json',
   'package-lock.json',

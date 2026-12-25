@@ -12,6 +12,8 @@ import { createReadStream } from 'node:fs';
 // Bytes per read. Larger than the stream default: on large transcripts the per-chunk overhead
 // dominated (257 chunks for a 16 MB file versus 17 at 1 MiB).
 export const LINE_READ_CHUNK_BYTES = 1024 * 1024;
+// The longest transcript line a reader parses; longer ones are counted as malformed, never held in memory.
+export const MAX_LINE_CHARS = 64 * 1024 * 1024;
 
 export async function forEachLine(file: string, maxChars: number, onLine: (line: string | null) => void): Promise<void> {
   const stream = createReadStream(file, { encoding: 'utf8', highWaterMark: LINE_READ_CHUNK_BYTES });

@@ -1,10 +1,9 @@
 import type Database from 'better-sqlite3';
 import { spawn } from 'node:child_process';
 import { randomUUID } from 'node:crypto';
-import { existsSync, readFileSync, rmSync, writeFileSync } from 'node:fs';
-import { stat } from 'node:fs/promises';
+import { existsSync, readFileSync, rmSync, statSync, writeFileSync } from 'node:fs';
+import { lstat, stat } from 'node:fs/promises';
 import { basename, dirname, join, resolve } from 'node:path';
-import { getHeadCommit } from '../core/gitstate/gitRunner.js';
 import { applyIndexChanges, backgroundLockPath, clearDeadBackgroundLock, indexLockPath, INDEX_SCHEMA_VERSION, indexRepository, indexRepositoryLocked, indexWaitBudgetMs, IndexingInProgress, withIndexLock } from './indexer.js';
 import { MAX_CONCURRENT_READS, mapLimited, readCandidate } from './walker.js';
 import type { Stats } from 'node:fs';
@@ -16,11 +15,12 @@ export type Refresh = 'fresh' | 'patched' | 'reindexed' | 'none';
 /**
  * Stat one indexed path. Only "no such file" means the row is gone; any other failure (EPERM, EBUSY, EACCES) says nothing
  * about the file, so the row is kept and the next lookup tries again rather than dropping searchable content.
+ * A symlink counts as gone, as in the walk: following it would index a file outside the repository.
  */
 async function statIndexed(path: string): Promise<Stats | 'gone' | 'unknown'> {
   try {
-    const info = await stat(path);
-    return info.isDirectory() ? 'gone' : info;
+    const info = await lstat(path);
+    return info.isFile() ? info : 'gone';
   } catch (error) {
     const code = (error as NodeJS.ErrnoException).code;
     return code === 'ENOENT' || code === 'ENOTDIR' ? 'gone' : 'unknown';
@@ -32,15 +32,6 @@ function alive(pid: number | undefined): boolean {
   try { process.kill(pid!, 0); return true; } catch (error) { return (error as NodeJS.ErrnoException).code === 'EPERM'; }
 }
 
-function gitHeadPath(root: string): string | undefined {
-  const direct = join(root, '.git', 'HEAD');
-  if (existsSync(direct)) return direct;
-  try {
-    const gitDir = /^gitdir:\s*(.+)$/m.exec(readFileSync(join(root, '.git'), 'utf8'))?.[1];
-    return gitDir ? join(resolve(root, gitDir), 'HEAD') : undefined;
-  } catch { return undefined; }
-}
-
 function startBackgroundIndex(db: Database.Database, repoId: string): void {
   if (db.name === ':memory:' || !process.argv[1] || !existsSync(process.argv[1])) return;
   const writerLock = indexLockPath(db.name, repoId);
@@ -50,15 +41,19 @@ function startBackgroundIndex(db: Database.Database, repoId: string): void {
   } catch { /* No active indexer. */ }
 
   const backgroundLock = backgroundLockPath(db.name, repoId);
-  for (;;) {
+  for (let attempt = 0; ; attempt++) {
     try { writeFileSync(backgroundLock, JSON.stringify({ pid: process.pid, at: Date.now() }), { flag: 'wx' }); break; }
     catch (error) {
       if ((error as NodeJS.ErrnoException).code !== 'EEXIST') throw error;
+      let held: { pid?: number } | undefined;
+      try { held = JSON.parse(readFileSync(backgroundLock, 'utf8')) as { pid?: number }; } catch { /* Partial: still being written, or damaged. */ }
+      if (alive(held?.pid)) return;
       try {
-        const lock = JSON.parse(readFileSync(backgroundLock, 'utf8')) as { pid?: number };
-        if (alive(lock.pid)) return;
-      } catch { /* A partial marker is replaced below. */ }
-      rmSync(backgroundLock, { force: true });
+        // Another process creates the marker and fills it a moment later; only an old unreadable one is damaged.
+        if (!held && Date.now() - statSync(backgroundLock).mtimeMs < 5_000) return;
+        rmSync(backgroundLock, { force: true });
+      } catch (removal) { if ((removal as NodeJS.ErrnoException).code !== 'ENOENT') return; } // held open by another process: it owns the marker
+      if (attempt === 3) return;
     }
   }
   try {
@@ -117,22 +112,11 @@ export async function refreshIndex(db: Database.Database, repoId: string, root: 
 }
 
 async function refreshIndexLocked(db: Database.Database, repoId: string, root: string, options: { reindex: boolean }): Promise<Refresh> {
-  const state = db.prepare('SELECT active_generation, schema_version, git_head AS gitHead FROM repo_index_state WHERE repo_id = ?').get(repoId) as { active_generation: number | null; schema_version: number; gitHead: string | null } | undefined;
+  const state = db.prepare('SELECT active_generation, schema_version FROM repo_index_state WHERE repo_id = ?').get(repoId) as { active_generation: number | null; schema_version: number } | undefined;
   const generation = state?.active_generation;
   if (generation == null) return 'none';
   // Built by an older extractor: rebuild, or a new kind of symbol stays invisible until its file happens to change.
   if (options.reindex && state?.schema_version !== INDEX_SCHEMA_VERSION) { await indexRepositoryLocked(db, repoId, root, {}); return 'reindexed'; }
-  const indexedHead = state?.gitHead ?? null;
-  const completed = db.prepare('SELECT completed_at AS at FROM index_generations WHERE id = ?').get(generation) as { at: string | null } | undefined;
-  const builtAt = completed?.at ? Date.parse(completed.at) : 0;
-  const headFile = options.reindex ? gitHeadPath(root) : undefined;
-  const headInfo = headFile ? await stat(headFile).catch(() => null) : null;
-  const head = options.reindex && (indexedHead === null || (headInfo && headInfo.mtimeMs >= builtAt)) ? await getHeadCommit(root) : null;
-  if (head && indexedHead !== null && indexedHead !== head) {
-    await indexRepositoryLocked(db, repoId, root, { force: true });
-    db.prepare('UPDATE repo_index_state SET git_head = ? WHERE repo_id = ?').run(head, repoId);
-    return 'reindexed';
-  }
   const rows = db.prepare('SELECT id, path, mtime_ms AS mtimeMs, size_bytes AS sizeBytes FROM files WHERE generation_id = ?').all(generation) as Array<{ id: number; path: string; mtimeMs: number; sizeBytes: number }>;
   const changed: Array<{ row: (typeof rows)[number]; info: { mtimeMs: number; size: number } }> = [];
   const gone: number[] = [];
@@ -158,13 +142,9 @@ async function refreshIndexLocked(db: Database.Database, repoId: string, root: s
   }
   if (options.reindex && (structural || changed.length + gone.length > PATCH_LIMIT)) {
     await indexRepositoryLocked(db, repoId, root, { patchSmall: true });
-    if (head) db.prepare('UPDATE repo_index_state SET git_head = ? WHERE repo_id = ?').run(head, repoId);
     return 'reindexed';
   }
-  if (!changed.length && !gone.length) {
-    if (head) db.prepare('UPDATE repo_index_state SET git_head = ? WHERE repo_id = ?').run(head, repoId);
-    return 'fresh';
-  }
+  if (!changed.length && !gone.length) return 'fresh';
 
   // A changed file that cannot be read right now keeps its old row; the next lookup sees it as changed again and retries.
   const parsed = await mapLimited(changed, MAX_CONCURRENT_READS, async ({ row, info }) => {
@@ -172,15 +152,11 @@ async function refreshIndexLocked(db: Database.Database, repoId: string, root: s
     catch { return null; }
   });
   const readable = parsed.filter((entry): entry is { row: (typeof rows)[number]; file: Awaited<ReturnType<typeof readCandidate>> } => entry !== null);
-  if (!readable.length && !gone.length) {
-    if (head) db.prepare('UPDATE repo_index_state SET git_head = ? WHERE repo_id = ?').run(head, repoId);
-    return 'fresh';
-  }
+  if (!readable.length && !gone.length) return 'fresh';
   const now = new Date().toISOString();
   db.transaction(() => {
     applyIndexChanges(db, repoId, generation, readable.map(({ row, file }) => ({ path: row.path, file, oldId: row.id })), gone, now);
     db.prepare('UPDATE index_generations SET fingerprint = ? WHERE id = ?').run(`patched:${randomUUID()}`, generation);
   }).immediate();
-  if (head) db.prepare('UPDATE repo_index_state SET git_head = ? WHERE repo_id = ?').run(head, repoId);
   return 'patched';
 }

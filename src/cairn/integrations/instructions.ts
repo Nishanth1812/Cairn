@@ -1,12 +1,29 @@
-import { randomUUID } from 'node:crypto';
-import { mkdir, readFile, rename, rm, writeFile } from 'node:fs/promises';
-import { dirname, join } from 'node:path';
+import { readFile } from 'node:fs/promises';
+import { writeAtomic } from '../core/atomicWrite.js';
 
 export const BEGIN_MANAGED_BLOCK = '<!-- BEGIN WEFT MANAGED BLOCK -->';
 export const END_MANAGED_BLOCK = '<!-- END WEFT MANAGED BLOCK -->';
 
 function managedBlock(content: string): string {
   return `${BEGIN_MANAGED_BLOCK}\n${content.replace(/\r?\n$/, '')}\n${END_MANAGED_BLOCK}`;
+}
+
+/**
+ * The one reading of the markers: a [start, end) range for one BEGIN followed by one END, nothing when there are none.
+ * Anything else throws, because guessing where the block ends would replace or delete the user's own text.
+ */
+export function findManagedBlock(text: string, path: string): { start: number; end: number } | undefined {
+  const begins = text.split(BEGIN_MANAGED_BLOCK).length - 1, ends = text.split(END_MANAGED_BLOCK).length - 1;
+  if (!begins && !ends) return undefined;
+  const start = text.indexOf(BEGIN_MANAGED_BLOCK), end = text.indexOf(END_MANAGED_BLOCK);
+  if (begins !== 1 || ends !== 1 || end < start) throw new DamagedMarkers(path, begins, ends);
+  return { start, end: end + END_MANAGED_BLOCK.length };
+}
+
+export class DamagedMarkers extends Error {
+  constructor(path: string, begins: number, ends: number) {
+    super(`Damaged managed block markers in ${path} (${begins} BEGIN, ${ends} END). Keep exactly one "${BEGIN_MANAGED_BLOCK}" followed by one "${END_MANAGED_BLOCK}", or remove them all, then retry. The file was not changed.`);
+  }
 }
 
 export async function syncInstructions(targetPath: string, managedContent: string, dryRun = false): Promise<{ modified: boolean; content: string }> {
@@ -17,27 +34,19 @@ export async function syncInstructions(targetPath: string, managedContent: strin
     original = '';
   }
   const block = managedBlock(managedContent);
-  const start = original.indexOf(BEGIN_MANAGED_BLOCK);
-  const end = original.indexOf(END_MANAGED_BLOCK);
-  if ((start < 0) !== (end < 0) || (start >= 0 && end < start)) throw new Error(`Invalid managed instruction markers in ${targetPath}`);
+  const found = findManagedBlock(original, targetPath);
   let content: string;
-  if (start >= 0) {
-    const endAfter = end + END_MANAGED_BLOCK.length;
-    content = original.slice(0, start) + block + original.slice(endAfter);
+  if (found) {
+    content = original.slice(0, found.start) + block + original.slice(found.end);
   } else {
     content = original ? `${original}${original.endsWith('\n') ? '' : '\n'}${block}\n` : `${block}\n`;
   }
   const modified = content !== original;
-  if (modified && !dryRun) {
-    await mkdir(dirname(targetPath), { recursive: true });
-    const temporary = join(dirname(targetPath), `.${randomUUID()}.tmp`);
-    try { await writeFile(temporary, content, { encoding: 'utf8', flag: 'wx' }); await rename(temporary, targetPath); }
-    finally { await rm(temporary, { force: true }); }
-  }
+  if (modified && !dryRun) await writeAtomic(targetPath, content);
   return { modified, content };
 }
 
-export async function checkInstructions(targetPath: string, expectedContent: string): Promise<{ matches: boolean; diff?: string }> {
+export async function checkInstructions(targetPath: string, expectedContent: string): Promise<{ matches: boolean; diff?: string; damaged?: boolean }> {
   let actual: string;
   try { actual = await readFile(targetPath, 'utf8'); }
   catch (error) {
@@ -45,8 +54,12 @@ export async function checkInstructions(targetPath: string, expectedContent: str
     actual = '';
   }
   const expectedBlock = managedBlock(expectedContent);
-  const start = actual.indexOf(BEGIN_MANAGED_BLOCK);
-  const end = actual.indexOf(END_MANAGED_BLOCK);
-  const currentBlock = start >= 0 && end >= start ? actual.slice(start, end + END_MANAGED_BLOCK.length) : '';
+  let found: { start: number; end: number } | undefined;
+  try { found = findManagedBlock(actual, targetPath); }
+  catch (error) {
+    if (!(error instanceof DamagedMarkers)) throw error;
+    return { matches: false, diff: error.message, damaged: true };
+  }
+  const currentBlock = found ? actual.slice(found.start, found.end) : '';
   return currentBlock === expectedBlock ? { matches: true } : { matches: false, diff: `Expected:\n${expectedBlock}\nActual:\n${currentBlock || '(missing)'}` };
 }

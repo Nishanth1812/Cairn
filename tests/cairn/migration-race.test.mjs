@@ -37,7 +37,7 @@ test('two processes creating the same fresh state both succeed and write each mi
     assert.equal(first.code, 0, first.stderr);
     assert.equal(second.code, 0, second.stderr);
     const rows = ledger(env.HOME);
-    assert.deepEqual(rows.map((row) => row.version), Array.from({ length: 15 }, (_, index) => index + 1), `round ${round}`);
+    assert.deepEqual(rows.map((row) => row.version), Array.from({ length: 16 }, (_, index) => index + 1), `round ${round}`);
   }
 });
 

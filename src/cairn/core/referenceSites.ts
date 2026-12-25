@@ -7,41 +7,44 @@ export interface ReferenceSite {
   specifier?: string;
 }
 
+/** What a line leaves open for the next one. */
 export interface ReferenceMaskState {
   blockComment: boolean;
   stringDelimiter: string;
   templateBraces?: number[];
 }
 
-export function classifyReferenceLine(
+function classifyReferenceLine(
   sourceLine: string,
   code: string,
   hasOwner: boolean,
   inImport: boolean,
 ): { referenceKind: ReferenceSite['referenceKind']; nextInImport: boolean } {
-  const startsImport = /^\s*import\b/.test(sourceLine);
-  const pythonImport = /^\s*from\s+[\w.]+\s+import\b/.test(sourceLine);
+  // `import(...)` with an argument and `import.meta` are expressions; Go's `import (` opens a block.
+  const startsImport = /^\s*import\b(?!\s*\.)(?!\s*\(\s*\S)/.test(sourceLine) || /^\s*from\s+[\w.]+\s+import\b/.test(sourceLine);
   const cjsImport = /^\s*(?:const|let|var)\s+[^=]*=\s*require\s*\(/.test(code);
-  const isImport = inImport || startsImport || pythonImport || cjsImport;
-  const nextInImport = (inImport || startsImport) && !/\bfrom\s+['"]|^\s*import\s+['"]|;/.test(code);
-  if (isImport) return { referenceKind: 'import', nextInImport };
+  if (inImport || startsImport || cjsImport) {
+    // An import spans lines only while its bracket is open, in every supported language and with or without semicolons.
+    const balance = (code.match(/[{(]/g)?.length ?? 0) - (code.match(/[})]/g)?.length ?? 0);
+    return { referenceKind: 'import', nextInImport: inImport ? balance >= 0 : startsImport && balance > 0 };
+  }
   if (/^\s*export\s+(?:type\s+)?(?:\{|\*)/.test(sourceLine)) return { referenceKind: 're-export', nextInImport: false };
   return { referenceKind: hasOwner ? 'call' : 'module-level', nextInImport: false };
 }
 
-export function wildcardReexportSpecifier(sourceLine: string): string | undefined {
+function wildcardReexportSpecifier(sourceLine: string): string | undefined {
   return sourceLine.match(/^\s*export\s+(?:type\s+)?\*(?:\s+as\s+[\w$]+)?\s+from\s+['"]([^'"]+)['"]/)?.[1];
 }
 
 export function referenceSites(
   chunks: Array<{ startLine: number; safeText: string }>,
   symbols: Array<{ name: string; kind: string; startLine: number; endLine: number }>,
-  file: string,
+  language: string,
   targetNames: ReadonlySet<string>,
 ): ReferenceSite[] {
   const hits = new Map<string, ReferenceSite>();
   let lastLine = 0, blockComment = false, stringDelimiter = '', templateBraces: number[] = [], inImport = false;
-  const active: typeof symbols = [];
+  const active: Array<(typeof symbols)[number] & { seen?: boolean }> = [];
   let nextOwner = 0;
   for (const chunk of chunks) {
     const lines = chunk.safeText.split('\n');
@@ -50,15 +53,15 @@ export function referenceSites(
       if (line <= lastLine) continue;
       if (lastLine && line !== lastLine + 1) { blockComment = false; stringDelimiter = ''; templateBraces = []; inImport = false; }
       lastLine = line;
-      while (nextOwner < symbols.length && symbols[nextOwner]!.startLine <= line) active.push(symbols[nextOwner++]!);
+      while (nextOwner < symbols.length && symbols[nextOwner]!.startLine <= line) active.push({ ...symbols[nextOwner++]! });
       for (let i = active.length - 1; i >= 0; i--) if (active[i]!.endLine < line) active.splice(i, 1);
-      const owner = active.reduce<(typeof symbols)[number] | undefined>((best, symbol) => !best || symbol.endLine - symbol.startLine < best.endLine - best.startLine ? symbol : best, undefined);
+      const owner = active.reduce<(typeof active)[number] | undefined>((best, symbol) => !best || symbol.endLine - symbol.startLine < best.endLine - best.startLine ? symbol : best, undefined);
       const sourceLine = lines[offset]!;
       const code = maskCommentsAndStrings(sourceLine, { blockComment, stringDelimiter, templateBraces }, (state) => {
         blockComment = state.blockComment;
         stringDelimiter = state.stringDelimiter;
         templateBraces = state.templateBraces ?? [];
-      }, /\.py$/i.test(file));
+      }, language);
       const { referenceKind, nextInImport } = classifyReferenceLine(sourceLine, code, Boolean(owner), inImport);
       inImport = nextInImport;
       const groupName = owner?.name ?? 'module level';
@@ -66,7 +69,9 @@ export function referenceSites(
       for (const match of code.matchAll(/[\p{L}\p{N}_$]+/gu)) {
         const identifier = match[0]!;
         if (!targetNames.has(identifier)) continue;
-        if (owner?.name === identifier && owner.startLine === line && /(?:function|class|interface|type|const|let|var)\s+$/.test(code.slice(0, match.index))) continue;
+// A declaration's own name is its first occurrence at or after its start line, whatever the language's keyword is.
+        const declared = active.find((symbol) => !symbol.seen && symbol.name === identifier);
+        if (declared) { declared.seen = true; continue; }
         const site = { identifier, line, groupName, symbolKind, referenceKind };
         hits.set(`${line}:${identifier}:${referenceKind}`, site);
       }
@@ -77,27 +82,39 @@ export function referenceSites(
   return [...hits.values()];
 }
 
+const HASH_COMMENTS = new Set(['python', 'ruby', 'shell', 'php']);
+const NO_SLASH_COMMENTS = new Set(['python', 'ruby', 'shell']);
+const TRIPLE_QUOTES = new Set(['python', 'kotlin', 'swift', 'java', 'csharp']);
+const SCRIPT = new Set(['typescript', 'javascript', 'vue']);
+const REGEX_LITERAL = /\/(?:[^/\\[]|\\.|\[(?:[^\]\\]|\\.)*\])+\/[a-z]*/y;
+
+/** The line with comments and string contents replaced by spaces, so columns stay the same. State carries over to the next line. */
 export function maskCommentsAndStrings(
   line: string,
   initial: ReferenceMaskState,
   save: (state: ReferenceMaskState) => void,
-  python: boolean,
+  language: string,
 ): string {
   let output = '', quote = initial.stringDelimiter;
   let blockComment = initial.blockComment;
   const templateBraces = [...(initial.templateBraces ?? [])];
+  if (!quote && !blockComment && !templateBraces.length && !/["'`/#]/.test(line)) return line;
+  const script = SCRIPT.has(language), slashComments = !NO_SLASH_COMMENTS.has(language), hashComments = HASH_COMMENTS.has(language);
+  let openedHere = false; // whether the current string began on this line
+  let last = ''; // last character that is not a space, to tell a regex literal from a division
   for (let i = 0; i < line.length; i++) {
     const char = line[i]!, next = line[i + 1];
-    if (blockComment) { if (char === '*' && next === '/') { blockComment = false; i++; } output += ' '; continue; }
+    if (blockComment) { if (char === '*' && next === '/') { blockComment = false; output += ' '; i++; } output += ' '; continue; }
     if (quote) {
-      if (quote === '`' && char === '$' && next === '{') {
+      if (script && quote === '`' && char === '$' && next === '{') {
         templateBraces.push(1);
         quote = '';
         output += '  ';
         i++;
         continue;
       }
-      if (line.startsWith(quote, i)) { output += ' '.repeat(quote.length); i += quote.length - 1; quote = ''; continue; }
+      // A closing quote stays visible, so that a line ending in a string does not look unfinished.
+      if (line.startsWith(quote, i)) { output += (openedHere ? '"' : ' ').padEnd(quote.length); i += quote.length - 1; quote = ''; last = '"'; continue; }
       if (char === '\\') { output += '  '; i++; continue; }
       output += ' ';
       continue;
@@ -114,13 +131,23 @@ export function maskCommentsAndStrings(
         }
       }
     }
-    if (char === '/' && next === '/') break;
-    if (char === '/' && next === '*') { blockComment = true; output += '  '; i++; continue; }
-    if (python && char === '#') break;
-    if (python && (line.startsWith('"""', i) || line.startsWith("'''", i))) { quote = line.slice(i, i + 3); output += '   '; i += 2; continue; }
-    if (char === '"' || char === "'" || char === '`') { quote = char; output += ' '; continue; }
+    if (slashComments && char === '/' && next === '/') break;
+    if (slashComments && char === '/' && next === '*') { blockComment = true; output += '  '; i++; continue; }
+    // `$#` and `${x#y}` in shell and `#[Attribute]` in PHP are not comments.
+    if (hashComments && char === '#' && (language !== 'shell' || !i || /\s/.test(line[i - 1]!)) && (language !== 'php' || next !== '[')) break;
+    if (script && char === '/' && (!last || '(,=:[!&|?{;+*%~^'.includes(last) || /\b(?:return|typeof|case|throw)\s*$/.test(output.slice(-10)))) {
+      REGEX_LITERAL.lastIndex = i;
+      const literal = REGEX_LITERAL.exec(line)?.[0];
+      if (literal) { output += ' '.repeat(literal.length); i += literal.length - 1; last = '"'; continue; }
+    }
+    if (TRIPLE_QUOTES.has(language) && (line.startsWith('"""', i) || (language === 'python' && line.startsWith("'''", i)))) { quote = line.slice(i, i + 3); openedHere = true; output += '   '; i += 2; continue; }
+    // In Rust an apostrophe also starts a lifetime (`&'a str`), and shell double quotes hold calls (`"$(name)"`), so neither opens a string there.
+    const opensString = char === '"' ? language !== 'shell' : char === '`' ? language !== 'shell' : char === "'" && (language !== 'rust' || /^'(?:\\.[^']*|[^\\'])'/.test(line.slice(i, i + 14)));
+    if (opensString) { quote = char; openedHere = true; output += ' '; continue; }
     output += char;
+    if (char !== ' ' && char !== '\t') last = char;
   }
-  save({ blockComment, stringDelimiter: quote === '`' || quote.length === 3 ? quote : '', templateBraces });
+  const spansLines = quote.length === 3 || (quote === '`' && (script || language === 'go'));
+  save({ blockComment, stringDelimiter: spansLines ? quote : '', templateBraces });
   return output;
 }

@@ -192,3 +192,22 @@ test('does not sum the same reliably identified usage record found in another tr
       { sessions: 2, inputTokens: 324, outputTokens: 83, cacheReadTokens: 3020, cacheCreationTokens: 320 });
   } finally { rmSync(home, { recursive: true, force: true }); }
 });
+
+test('a session of zero-token <synthetic> placeholders has no provider usage; one with real tokens still counts', () => {
+  const home = mkdtempSync(join(tmpdir(), 'cairn-claude-synthetic-'));
+  const zero = { input_tokens: 0, output_tokens: 0, cache_read_input_tokens: 0, cache_creation_input_tokens: 0 };
+  const session = (name, lines) => writeFileSync(join(home, '.claude', 'projects', 'demo', `${name}.jsonl`), lines.map((line) => JSON.stringify(line)).join('\n'), 'utf8');
+  const audit = () => JSON.parse(optimize(['audit', '--consent', '--json', '--home', home]).stdout).data.usage;
+  try {
+    mkdirSync(join(home, '.claude', 'projects', 'demo'), { recursive: true });
+    session('placeholder', [assistant('2026-11-01T10:00:00Z', '<synthetic>', zero), assistant('2026-11-01T10:00:01Z', '<synthetic>', zero)]);
+    const only = audit();
+    assert.equal(only.sessionsWithProviderUsage, 0);
+    assert.equal(only.sessionsWithoutProviderUsage, 1);
+    assert.deepEqual(only.byModel, {});
+    session('real', [assistant('2026-11-01T11:00:00Z', '<synthetic>', zero), assistant('2026-11-01T11:00:01Z', 'claude-test-model', { ...zero, input_tokens: 7 })]);
+    const mixed = audit();
+    assert.equal(mixed.sessionsWithProviderUsage, 1);
+    assert.deepEqual(Object.keys(mixed.byModel), ['claude-test-model']);
+  } finally { rmSync(home, { recursive: true, force: true }); }
+});

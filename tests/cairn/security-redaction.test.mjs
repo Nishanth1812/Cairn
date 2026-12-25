@@ -28,6 +28,8 @@ test('redactDeep redacts secrets inside strings in arrays and objects', () => {
 
 const piiMasked = [
   ['email', 'mail dn8.porps@gmail.com now', 'mail [EMAIL_1] now'],
+  ['email in a URL query', 'https://example.test/reset?email=ann.lee@example.com&x=1', 'https://example.test/reset?email=[EMAIL_1]&x=1'],
+  ['email in angle brackets', 'Ann <ann+tag@mail.example.co.uk>.', 'Ann <[EMAIL_1]>.'],
   ['dashed phone', 'call 555-123-4567', 'call [PHONE_1]'],
   ['parenthesised phone', 'call (555) 123-4567', 'call [PHONE_1]'],
   ['dotted phone', 'call 555.123.4567', 'call [PHONE_1]'],
@@ -41,6 +43,12 @@ const piiKept = [
   ['epoch seconds', 'epoch 1700000000'],
   ['bare ten digit id', 'id 12345678901'],
   ['short dashed id', 'ids 555-1234'],
+  ['package version', 'npm i react@18.3.1 next@15.0.0-canary.1 left-pad@1.x.x'],
+  ['pinned action', 'uses: actions/checkout@v7.0.1-rc.next'],
+  ['SSH remote', 'git@github.com:owner/repo.git'],
+  ['image scale', 'assets/icon@2x.png logo@3x.png'],
+  ['path with an at sign', 'src/pages/user@example.com/index.ts'],
+  ['scoped package', '@scope/pkg.name'],
 ];
 
 for (const [label, input, expected] of piiMasked) {

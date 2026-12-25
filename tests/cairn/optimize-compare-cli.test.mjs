@@ -49,6 +49,7 @@ test('compare reads two explicit reports without host consent and keeps cross-ho
     assert.match(text.stdout, /Cairn Optimize comparison — incomparable/);
     assert.match(text.stdout, /Input tokens\s+100 → 50 \(delta unavailable\)/);
     assert.match(text.stdout, /Identical re-reads/);
+    assert.match(text.stdout, /Reasoning tokens\s+unavailable → unavailable \(delta unavailable\)/);
     assert.doesNotMatch(text.stdout, /^\s*\{/);
   } finally { rmSync(dir, { recursive: true, force: true }); }
 });

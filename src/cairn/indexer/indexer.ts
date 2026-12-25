@@ -26,7 +26,7 @@ export function indexWaitBudgetMs(): number {
 type StoreStatements = { file: Database.Statement; symbol: Database.Statement; chunk: Database.Statement; meta: Database.Statement };
 
 // Bump when what is stored per file changes (symbol rules, chunking): refreshIndex then rebuilds every repo on its next lookup.
-export const INDEX_SCHEMA_VERSION = 10;
+export const INDEX_SCHEMA_VERSION = 11;
 
 function saveDirectories(db: Database.Database, generationId: number, directories: DirectorySnapshot[]): void {
   db.prepare('DELETE FROM index_directories WHERE generation_id = ?').run(generationId);
@@ -124,12 +124,14 @@ export async function withIndexLock<T>(db: Database.Database, repoId: string, ac
       await new Promise(resolve => setTimeout(resolve, 50));
     }
   }
-  const stamp = setInterval(() => { stampLock(lockPath, token).catch(() => undefined); }, LOCK_STAMP_MS);
+  let stamping: Promise<void> = Promise.resolve();
+  const stamp = setInterval(() => { stamping = stampLock(lockPath, token).catch(() => undefined); }, LOCK_STAMP_MS);
   stamp.unref();
   try { return await action(); }
   catch (error) { if (isStorageError(error)) throw storageFailure(dirname(db.name), error, 64 * 1024 * 1024); throw error; }
   finally {
     clearInterval(stamp);
+    await stamping; // a stamp still in flight would rename itself over the lock after its release
     // Cleanup must not replace the action's result or error, so nothing here may throw.
     await removeLockWhen(lockPath, async (held) => held?.token === token).catch(() => undefined);
     await removeOwnBackgroundLock(db.name, repoId).catch(() => undefined);
@@ -198,7 +200,7 @@ export async function indexRepositoryLocked(
   const selectSymbols = db.prepare('SELECT name, kind, start_line, end_line FROM symbols WHERE file_id = ?');
   const selectChunks = db.prepare('SELECT ordinal, start_line, end_line, content_hash, safe_text, search_extra, token_estimate FROM chunks WHERE file_id = ?');
   const selectFileMeta = db.prepare('SELECT path_text, symbol_text FROM file_search_meta WHERE file_id = ?');
-  const chunkInsertTrigger = db.prepare("SELECT sql FROM sqlite_master WHERE type = 'trigger' AND name = 'chunks_ai'").get() as { sql: string } | undefined;
+  const chunkInsertTrigger = (db.prepare("SELECT sql FROM sqlite_master WHERE type = 'trigger' AND name = 'chunks_ai'").get() as { sql: string }).sql;
   let symbolCount = 0;
   let chunkCount = 0;
   let generationId = -1;
@@ -207,7 +209,7 @@ export async function indexRepositoryLocked(
       db.prepare('DELETE FROM index_generations WHERE repo_id = ? AND status IN (\'building\', \'failed\') AND id != COALESCE(?, -1)').run(repoId, activeId);
       const buildingId = Number(db.prepare('INSERT INTO index_generations (repo_id, fingerprint, status, started_at) VALUES (?, ?, \'building\', ?)').run(repoId, fingerprint, now).lastInsertRowid);
       saveDirectories(db, buildingId, directories);
-      if (chunkInsertTrigger) db.exec('DROP TRIGGER chunks_ai');
+      db.exec('DROP TRIGGER chunks_ai'); // one bulk insert below is faster than a trigger per chunk
       for (const file of candidates) {
         // Skipped files carry no symbols or chunks, so they are always written fresh rather than copied.
         if (!file.unchanged || file.skipped) {
@@ -230,8 +232,9 @@ export async function indexRepositoryLocked(
         symbolCount += symbols.length;
         chunkCount += chunks.length;
       }
-      db.prepare("INSERT INTO chunk_fts(chunk_fts) VALUES('rebuild')").run();
-      if (chunkInsertTrigger) db.exec(chunkInsertTrigger.sql);
+      // Only this generation's text: 'rebuild' would re-read every repository in the database while holding the write lock.
+      db.prepare('INSERT INTO chunk_fts(rowid, path_text, symbol_text, search_text) SELECT v.id, v.path_text, v.symbol_text, v.search_text FROM files f JOIN chunks c ON c.file_id = f.id JOIN chunk_fts_content v ON v.id = c.id WHERE f.generation_id = ? ORDER BY c.id').run(buildingId);
+      db.exec(chunkInsertTrigger);
       populateReferenceEdges(db, buildingId);
       populateReferenceSites(db, buildingId);
       db.prepare('UPDATE index_generations SET status = \'ready\', completed_at = ? WHERE id = ?').run(new Date().toISOString(), buildingId);
@@ -277,6 +280,7 @@ export function storeFile(db: Database.Database, repoId: string, generationId: n
 export function applyIndexChanges(db: Database.Database, repoId: string, generationId: number, changes: Array<{ path: string; file: CandidateFile | null; oldId?: number }>, removedIds: number[], now: string): void {
   const namesFor = db.prepare('SELECT name FROM symbols WHERE file_id = ?');
   const names = new Set<string>();
+  const definedBefore = new Set((db.prepare('SELECT DISTINCT s.name FROM symbols s JOIN files f ON f.id = s.file_id WHERE f.generation_id = ?').all(generationId) as Array<{ name: string }>).map(({ name }) => name));
   const affected = new Set(changes.filter(change => change.file && !change.file.skipped).map(change => change.path));
   const ids = [...new Set([...removedIds, ...changes.flatMap(change => change.oldId === undefined ? [] : [change.oldId])])];
   for (const id of ids) for (const { name } of namesFor.all(id) as Array<{ name: string }>) names.add(name);
@@ -291,7 +295,8 @@ export function applyIndexChanges(db: Database.Database, repoId: string, generat
   }
   const fileCount = (db.prepare('SELECT COUNT(*) AS n FROM files WHERE generation_id = ?').get(generationId) as { n: number }).n;
   const TRIVIAL_NAMES = new Set(['id', 'get', 'set', 'name', 'run', 'map', 'key', 'val', 'err', 'res', 'req', 'ctx', 'db', 'fs']);
-  const namesList = [...names].filter(name => fileCount <= 50 || (name.length > 2 && !TRIVIAL_NAMES.has(name)));
+  // Common names are skipped to keep a patch small, except when the name is newly defined: its callers have no reference rows yet.
+  const namesList = [...names].filter(name => fileCount <= 50 || !definedBefore.has(name) || (name.length > 2 && !TRIVIAL_NAMES.has(name)));
   const allFiles = namesList.some(name => !/[\p{L}\p{N}]/u.test(name));
   if (!allFiles) {
     const candidates = db.prepare('SELECT DISTINCT f.path FROM chunk_fts JOIN chunks c ON c.id = chunk_fts.rowid JOIN files f ON f.id = c.file_id WHERE chunk_fts MATCH ? AND f.generation_id = ?');
@@ -321,7 +326,7 @@ export function populateReferenceSites(db: Database.Database, generationId: numb
     db.prepare('DELETE FROM reference_sites WHERE file_id = ?').run(file.id);
     const symbols = getSymbols.all(file.id) as Array<{ name: string; kind: string; startLine: number; endLine: number }>;
     const chunks = getChunks.all(file.id) as Array<{ startLine: number; safeText: string }>;
-    for (const site of referenceSites(chunks, symbols, file.path, targetNames)) {
+    for (const site of referenceSites(chunks, symbols, detectLanguage(file.path) ?? '', targetNames)) {
       insert.run(file.id, site.identifier, site.line, site.groupName, site.symbolKind, site.referenceKind, site.specifier ?? null);
     }
   }

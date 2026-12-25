@@ -1,11 +1,11 @@
-import { randomUUID } from 'node:crypto';
-import { copyFile, mkdir, readFile, rename, rm, writeFile } from 'node:fs/promises';
+import { copyFile, mkdir, readFile } from 'node:fs/promises';
 import { existsSync } from 'node:fs';
 import { dirname, join } from 'node:path';
+import { writeAtomic } from '../core/atomicWrite.js';
 import { getUserPaths } from './paths.js';
 
-export interface WeftConfig { version: 1; repositories: string[]; autoOnboard: boolean; maxTrackedFiles: number; retentionDays: number }
-const DEFAULT_CONFIG: WeftConfig = { version: 1, repositories: [], autoOnboard: true, maxTrackedFiles: 20_000, retentionDays: 90 };
+export interface WeftConfig { version: 1; autoOnboard: boolean; maxTrackedFiles: number; retentionDays: number }
+const DEFAULT_CONFIG: WeftConfig = { version: 1, autoOnboard: true, maxTrackedFiles: 20_000, retentionDays: 90 };
 const configPath = () => join(getUserPaths().config, 'config.json');
 
 /** The user's config file exists but is not valid JSON. Saving over it would destroy their settings, so saves refuse. */
@@ -18,7 +18,7 @@ export class ConfigParseError extends Error {
 function validateConfig(value: unknown): WeftConfig {
   if (!value || typeof value !== 'object' || Array.isArray(value)) return { ...DEFAULT_CONFIG };
   const data = value as Record<string, unknown>;
-  return { version: 1, repositories: Array.isArray(data.repositories) ? data.repositories.filter((v): v is string => typeof v === 'string') : [], autoOnboard: typeof data.autoOnboard === 'boolean' ? data.autoOnboard : true, maxTrackedFiles: Number.isSafeInteger(data.maxTrackedFiles) && Number(data.maxTrackedFiles) > 0 ? Number(data.maxTrackedFiles) : 20_000, retentionDays: Number.isSafeInteger(data.retentionDays) && Number(data.retentionDays) >= 1 && Number(data.retentionDays) <= 3650 ? Number(data.retentionDays) : 90 };
+  return { version: 1, autoOnboard: typeof data.autoOnboard === 'boolean' ? data.autoOnboard : true, maxTrackedFiles: Number.isSafeInteger(data.maxTrackedFiles) && Number(data.maxTrackedFiles) > 0 ? Number(data.maxTrackedFiles) : 20_000, retentionDays: Number.isSafeInteger(data.retentionDays) && Number(data.retentionDays) >= 1 && Number(data.retentionDays) <= 3650 ? Number(data.retentionDays) : 90 };
 }
 
 // PowerShell 5 writes a UTF-8 byte-order mark, which JSON.parse rejects.
@@ -40,10 +40,8 @@ export async function loadConfig(path = configPath()): Promise<WeftConfig> {
 export async function saveConfig(config: WeftConfig, path = configPath()): Promise<void> {
   await refuseToReplaceCorruptConfig(path);
   const valid = validateConfig(config);
-  await mkdir(dirname(path), { recursive: true });
-  const temporary = join(dirname(path), `.${randomUUID()}.tmp`);
-  try { await writeFile(temporary, `${JSON.stringify(valid, null, 2)}\n`, { encoding: 'utf8', flag: 'wx' }); await rename(temporary, path); }
-  finally { await rm(temporary, { force: true }); }
+  await mkdir(dirname(path), { recursive: true, mode: 0o700 });
+  await writeAtomic(path, `${JSON.stringify(valid, null, 2)}\n`);
 }
 
 /** An unparseable existing file is copied to `<file>.bad` (kept if one is already there) and the save is refused. */

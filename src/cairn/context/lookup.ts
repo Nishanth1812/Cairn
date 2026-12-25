@@ -1,5 +1,6 @@
 import type Database from 'better-sqlite3';
 import { performance } from 'node:perf_hooks';
+import { createContext, Script } from 'node:vm';
 
 export const SYMBOL_KINDS = ['function', 'class', 'interface', 'type', 'method', 'variable'];
 
@@ -16,40 +17,67 @@ function exactExcerpt(line: string, needle: string): string {
   return `${start ? '…' : ''}${text.slice(start, start + 200)}${start + 200 < text.length ? '…' : ''}`;
 }
 
+/**
+ * The compiled --regex pattern. Agents carry grep's `a\|b` habit over: it reads as alternation unless the pattern already uses a bare `|`,
+ * or a `\|` has nothing beside it to alternate (`a\|\|b` looks for "||"). Throws when the pattern is invalid.
+ */
+export function searchPattern(text: string): RegExp {
+  const tokens: string[] = text.match(/\\[\s\S]|[\s\S]/g) ?? [];
+  const escaped = (index: number) => tokens[index] === '\\|';
+  const literal = tokens.includes('|') || tokens.some((_token, index) => escaped(index) && (index === 0 || index === tokens.length - 1 || escaped(index + 1)));
+  if (!literal) { try { return new RegExp(tokens.map((token) => token === '\\|' ? '|' : token).join(''), 'i'); } catch { /* `a\|?` is only valid as written */ } }
+  return new RegExp(text, 'i');
+}
+
+export interface ExactOptions { regex?: boolean; /** Lowercase part of the path, matched against `pathPrefix` + path. */ within?: string; pathPrefix?: string; maxMs?: number }
+
+/** Rows matched per interruptible step: large enough that the step's own cost disappears, small enough to keep memory flat. */
+const ROWS_PER_STEP = 2000;
+
 /** Every line that contains `text` (case-insensitive, literal), as file:line. Semantic search ranks; this enumerates, for audits like "every reference to src/". */
-export function exactMatches(db: Database.Database, repoId: string, text: string, regex = false, maxMs = 5000): ExactMatch[] {
+export function exactMatches(db: Database.Database, repoId: string, text: string, options: ExactOptions = {}): ExactMatch[] {
+  const { regex = false, within = '', pathPrefix = '', maxMs = 5000 } = options;
   const generation = activeGeneration(db, repoId);
   if (generation === null || !text) return [];
-  // SQLite lower() is ASCII-only, so skip the SQL prefilter for non-ASCII literals and filter with JS locale-aware case folding.
-  let asciiOnly = true;
-  for (let i = 0; i < text.length; i++) if (text.charCodeAt(i) > 0x7f) { asciiOnly = false; break; }
-  const statement = db.prepare(`
+  // SQLite lower() is ASCII-only, so text with other characters skips the SQL filter and is compared in JS alone.
+  const ascii = (value: string) => { for (let i = 0; i < value.length; i++) if (value.charCodeAt(i) > 0x7f) return false; return true; };
+  const rows = db.prepare(`
     SELECT f.path AS path, c.start_line AS startLine, c.safe_text AS safeText
-    FROM chunks c JOIN files f ON f.id = c.file_id
-    WHERE f.repo_id = ? AND f.generation_id = ? AND (? IS NULL OR instr(lower(c.safe_text), lower(?)) > 0)
+    FROM files f JOIN chunks c ON c.file_id = f.id
+    WHERE f.repo_id = ? AND f.generation_id = ? AND (? IS NULL OR instr(lower(c.safe_text), lower(?)) > 0) AND (? = '' OR instr(lower(? || f.path), ?) > 0)
     ORDER BY f.path, c.start_line
-  `);
-  // Agents carry grep's "a\|b" habit over; read it as alternation unless the pattern already uses a bare "|".
-  const pattern = regex ? new RegExp(/(^|[^\\])\|/.test(text) ? text : text.replaceAll('\\|', '|'), 'i') : null;
+  `).iterate(repoId, generation, regex || !ascii(text) ? null : text, text, ascii(within) ? within : '', pathPrefix, within) as IterableIterator<{ path: string; startLine: number; safeText: string }>;
+  const pattern = regex ? searchPattern(text) : null;
   const needle = text.toLocaleLowerCase(), seen = new Set<string>(), found: ExactMatch[] = [];
-  const started = performance.now();
-  let scanned = 0;
-  for (const row of statement.iterate(repoId, generation, regex || !asciiOnly ? null : text, text) as IterableIterator<{ path: string; startLine: number; safeText: string }>) {
-    if (++scanned % 250 === 0 && performance.now() - started > maxMs) {
-      throw new Error(`Search timed out after ${Math.round(performance.now() - started)}ms; narrow the query with --path.`);
-    }
-    const lines = row.safeText.split(/\r?\n/);
-    for (let index = 0; index < lines.length; index++) {
-      if (regex && index % 50 === 0 && performance.now() - started > maxMs) {
-        throw new Error(`Regex search timed out after ${Math.round(performance.now() - started)}ms; simplify the pattern or narrow with --path.`);
+  let batch: Array<{ path: string; startLine: number; safeText: string }> = [];
+  const scan = () => {
+    for (const row of batch) {
+      const lines = row.safeText.split(/\r?\n/);
+      for (let index = 0; index < lines.length; index++) {
+        const line = lines[index]!;
+        const key = `${row.path}:${row.startLine + index}`;
+        // Chunks overlap, so the same line can arrive twice.
+        const hit = pattern ? pattern.exec(line)?.[0].toLocaleLowerCase() : line.toLocaleLowerCase().includes(needle) ? needle : undefined;
+        if (hit !== undefined && !seen.has(key)) { seen.add(key); found.push({ path: row.path, line: row.startLine + index, text: exactExcerpt(line, hit) }); }
       }
-      const line = lines[index]!;
-      const key = `${row.path}:${row.startLine + index}`;
-      // Chunks overlap, so the same line can arrive twice.
-      const hit = pattern ? pattern.exec(line)?.[0].toLocaleLowerCase() : line.toLocaleLowerCase().includes(needle) ? needle : undefined;
-      if (hit !== undefined && !seen.has(key)) { seen.add(key); found.push({ path: row.path, line: row.startLine + index, text: exactExcerpt(line, hit) }); }
     }
+    batch = [];
+  };
+  const started = performance.now();
+  // A pattern can backtrack for minutes inside one exec() call. A vm timeout is what can stop it; the vm is not a security boundary here.
+  const step = new Script('scan()'), context = createContext({ scan });
+  const runStep = () => {
+    try { step.runInContext(context, { timeout: Math.max(1, Math.round(maxMs - (performance.now() - started))) }); }
+    catch (error) {
+      if ((error as NodeJS.ErrnoException).code !== 'ERR_SCRIPT_EXECUTION_TIMEOUT') throw error;
+      throw new Error(`Search timed out after ${maxMs}ms; ${regex ? 'simplify the pattern or ' : ''}narrow the query with --path.`, { cause: error });
+    }
+  };
+  for (const row of rows) {
+    if (within && !`${pathPrefix}${row.path}`.toLowerCase().includes(within)) continue;
+    if (batch.push(row) >= ROWS_PER_STEP) runStep();
   }
+  runStep();
   return found;
 }
 

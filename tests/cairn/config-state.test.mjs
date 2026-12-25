@@ -73,3 +73,13 @@ test('the one path resolver keeps Windows and Linux locations and adds the macOS
   assert.equal(mac.state, '/Users/a/Library/Application Support/weft/state');
   assert.equal(probe('darwin', { HOME: '/Users/a', WEFT_STATE_DIR: '/tmp/elsewhere' }).state, '/tmp/elsewhere', 'WEFT_STATE_DIR wins on every platform');
 });
+
+test('a config that still has the retired repositories key loads, keeps its other settings, and saves without it', () => {
+  writeFileSync(configFile, '{"repositories": ["C:/old"], "autoOnboard": false}\n', 'utf8');
+  const status = cli(['auto', 'status', '--json']);
+  assert.equal(status.status, 0, status.stderr);
+  assert.equal(JSON.parse(status.stdout).data.autoOnboard, false);
+  const saved = cli(['auto', 'on', '--json']);
+  assert.equal(saved.status, 0, saved.stderr);
+  assert.equal('repositories' in JSON.parse(readFileSync(configFile, 'utf8')), false);
+});

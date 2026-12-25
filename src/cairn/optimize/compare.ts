@@ -24,6 +24,7 @@ export interface AuditComparison {
 const object = (value: unknown): value is JsonObject => typeof value === 'object' && value !== null && !Array.isArray(value);
 const finiteCount = (value: unknown): value is number => typeof value === 'number' && Number.isSafeInteger(value) && value >= 0;
 const HOSTS = new Set(['claude-code', 'codex', 'opencode']);
+const ROW_LIMIT = 10; // audit reports keep this many rows of each opportunity list
 
 function auditReport(value: unknown, label: string): JsonObject {
   const report = object(value) && object(value.data) ? value.data : value;
@@ -72,13 +73,30 @@ function coverageStatuses(report: JsonObject): Record<string, string> {
   return Object.fromEntries(Object.keys(categories).sort().map((key) => [key, String((categories[key] as JsonObject).coverage)]));
 }
 
-function sumByModel(models: JsonObject, field: string): number {
-  return Object.values(models).reduce<number>((sum, model) => {
-    const value = object(model) ? model[field] : undefined;
-    if (field === 'reasoningTokens' && value === undefined) return sum;
-    if (!finiteCount(value)) throw new Error(`Audit report has invalid usage.byModel.${field}`);
-    return sum + value;
-  }, 0);
+// Only some hosts record reasoning tokens: a report without them has an unknown count, not zero.
+const absent = (source: unknown, field: string): boolean => field === 'reasoningTokens' && object(source) && source[field] === undefined;
+
+function count(source: unknown, field: string, where: string): number {
+  const value = object(source) ? source[field] : undefined;
+  if (!finiteCount(value)) throw new Error(`Audit report has invalid ${where}.${field}`);
+  return value;
+}
+
+function tokens(report: JsonObject, field: string): number | null {
+  const usage = report.usage as JsonObject;
+  if (usage.sessionsWithProviderUsage === 0) return null;
+  if (object(usage.totals)) return absent(usage.totals, field) ? null : count(usage.totals, field, 'usage.totals');
+  const models = Object.values(usage.byModel as JsonObject).filter((model) => !absent(model, field));
+  if (field === 'reasoningTokens' && !models.length) return null;
+  return models.reduce<number>((sum, model) => sum + count(model, field, 'usage.byModel'), 0);
+}
+
+/** The full per-project totals when the report has them; older reports only have the top rows, which may be cut short. */
+function opportunity(report: JsonObject, totalField: string, rowsField: string, valueField: string): { value: number; cut: boolean } {
+  const full = Array.isArray(report.byProject);
+  const rows = (full ? report.byProject : (report.opportunities as JsonObject)[rowsField]) as unknown[];
+  const value = rows.reduce<number>((sum, row) => sum + count(row, full ? totalField : valueField, full ? 'byProject' : `opportunities.${rowsField}`), 0);
+  return { value, cut: !full && rows.length >= ROW_LIMIT };
 }
 
 function metric(baseline: number | null, current: number | null, comparable: boolean): Metric {
@@ -108,21 +126,17 @@ export function compareReports(baselineValue: unknown, currentValue: unknown, an
   }
   if (relevantCoverage.some((key) => baseCoverage[key] !== undefined && baseCoverage[key] !== 'observable')) partialReasons.push('Baseline coverage limits one or more compared observation categories.');
   if (relevantCoverage.some((key) => currentCoverage[key] !== undefined && currentCoverage[key] !== 'observable')) partialReasons.push('Current coverage limits one or more compared observation categories.');
+  // A sum of cut lists is a floor, not a total, so no delta is computed from it.
+  const reads = [baseline, current].map((report) => opportunity(report, 'identicalReReads', 'repeatedReads', 'identicalRepeats'));
+  const searches = [baseline, current].map((report) => opportunity(report, 'repeatedSearches', 'repeatedSearches', 'calls'));
+  for (const [index, label] of ['Baseline', 'Current'].entries()) {
+    if (reads[index]!.cut || searches[index]!.cut) partialReasons.push(`${label} report has no per-project totals: repeated reads and searches cover only its top ${ROW_LIMIT} rows.`);
+  }
   const partial = partialReasons.length > 0;
   reasons.push(...partialReasons);
   reasons.push('Descriptive comparison only: matching task identity and time windows are not verified, and metric deltas do not establish savings or causation.');
 
-  const totals = (report: JsonObject, field: string): number | null => {
-    const usage = report.usage as JsonObject;
-    return usage.sessionsWithProviderUsage === 0 ? null : sumByModel(usage.byModel as JsonObject, field);
-  };
-  const sumRows = (report: JsonObject, rowsField: string, valueField: string): number =>
-    (report.opportunities as JsonObject)[rowsField] instanceof Array
-      ? ((report.opportunities as JsonObject)[rowsField] as JsonObject[]).reduce((sum, row) => {
-        if (!object(row) || !finiteCount(row[valueField])) throw new Error(`Audit report has invalid opportunities.${rowsField}.${valueField}`);
-        return sum + row[valueField];
-      }, 0)
-      : 0;
+  const listMetric = ([base, now]: Array<{ value: number; cut: boolean }>): Metric => metric(base!.value, now!.value, comparable && !base!.cut && !now!.cut);
   const metricPair = (read: (report: JsonObject) => number | null): Metric => metric(read(baseline), read(current), comparable);
   const baseLarge = (baseline.opportunities as JsonObject).largeToolOutputs as JsonObject;
   const currentLarge = (current.opportunities as JsonObject).largeToolOutputs as JsonObject;
@@ -149,13 +163,13 @@ export function compareReports(baselineValue: unknown, currentValue: unknown, an
     },
     metrics: {
       sessionsScanned: metricPair((report) => (report.bounds as JsonObject).sessionsScanned as number),
-      inputTokens: metricPair((report) => totals(report, 'inputTokens')),
-      outputTokens: metricPair((report) => totals(report, 'outputTokens')),
-      cacheReadTokens: metricPair((report) => totals(report, 'cacheReadTokens')),
-      cacheCreationTokens: metricPair((report) => totals(report, 'cacheCreationTokens')),
-      reasoningTokens: metricPair((report) => totals(report, 'reasoningTokens')),
-      repeatedReads: metricPair((report) => sumRows(report, 'repeatedReads', 'identicalRepeats')),
-      repeatedSearches: metricPair((report) => sumRows(report, 'repeatedSearches', 'calls')),
+      inputTokens: metricPair((report) => tokens(report, 'inputTokens')),
+      outputTokens: metricPair((report) => tokens(report, 'outputTokens')),
+      cacheReadTokens: metricPair((report) => tokens(report, 'cacheReadTokens')),
+      cacheCreationTokens: metricPair((report) => tokens(report, 'cacheCreationTokens')),
+      reasoningTokens: metricPair((report) => tokens(report, 'reasoningTokens')),
+      repeatedReads: listMetric(reads),
+      repeatedSearches: listMetric(searches),
       largeToolOutputCount: metric(baseLarge.count as number, currentLarge.count as number, comparable),
       largeToolOutputChars: metric(baseLarge.chars as number, currentLarge.chars as number, comparable),
     },

@@ -227,7 +227,21 @@ const v15 = `
 ALTER TABLE lookup_feedback ADD COLUMN returned TEXT;
 ALTER TABLE lookup_feedback ADD COLUMN resolved_at TEXT;
 `;
-const migrations = [{ version: 1, sql: v1 }, { version: 2, sql: v2 }, { version: 3, sql: v3 }, { version: 4, sql: v4 }, { version: 5, sql: v5 }, { version: 6, sql: v6 }, { version: 7, sql: v7 }, { version: 8, sql: v8 }, { version: 9, sql: v9 }, { version: 10, sql: v10 }, { version: 11, sql: v11 }, { version: 12, sql: v12 }, { version: 13, sql: v13 }, { version: 14, sql: v14 }, { version: 15, sql: v15 }];
+// Every deleted symbol cascades through parent_id; without an index each one scanned the symbols of every repo, so a rebuild
+// took minutes. The NOCASE index serves the case-insensitive definition lookup. The dropped tables and column were never written
+// or are no longer read.
+const v16 = `
+CREATE INDEX idx_symbols_parent ON symbols(parent_id);
+CREATE INDEX idx_symbols_name_nocase ON symbols(name COLLATE NOCASE);
+DROP TABLE session_tool_calls;
+DROP TABLE cache_diagnostics;
+DROP TABLE usage_events;
+DROP TABLE sessions;
+DROP TABLE transcript_files;
+DROP TABLE repo_config_overrides;
+ALTER TABLE repo_index_state DROP COLUMN git_head;
+`;
+const migrations = [{ version: 1, sql: v1 }, { version: 2, sql: v2 }, { version: 3, sql: v3 }, { version: 4, sql: v4 }, { version: 5, sql: v5 }, { version: 6, sql: v6 }, { version: 7, sql: v7 }, { version: 8, sql: v8 }, { version: 9, sql: v9 }, { version: 10, sql: v10 }, { version: 11, sql: v11 }, { version: 12, sql: v12 }, { version: 13, sql: v13 }, { version: 14, sql: v14 }, { version: 15, sql: v15 }, { version: 16, sql: v16 }];
 const checksum = (sql: string) => createHash('sha256').update(sql).digest('hex');
 // Migration 1 creates the ledger. Executing it as IF NOT EXISTS keeps a re-run from failing; the stored checksum is still of the original text.
 const sqlToRun = (migration: { sql: string }) => migration.sql.replace('CREATE TABLE schema_migrations ', 'CREATE TABLE IF NOT EXISTS schema_migrations ');

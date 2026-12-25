@@ -241,3 +241,16 @@ test('CODEX_HOME overrides the home-derived root; reading a rollout changes noth
     rmSync(alt, { recursive: true, force: true });
   }
 });
+
+test('a line over the 64 MB cap is skipped and counted as malformed, and the lines after it are still read', async () => {
+  const home = mkdtempSync(join(tmpdir(), 'cairn-codex-huge-'));
+  try {
+    const huge = eventMsg('2026-11-01T10:00:01.000Z', { type: 'exec_command_end', call_id: 'huge', aggregated_output: 'x'.repeat(64 * 1024 * 1024) });
+    const small = eventMsg('2026-11-01T10:00:02.000Z', { type: 'exec_command_end', call_id: 'small', aggregated_output: 'ok' });
+    const { summary } = await summarize(home, `2026/11/01/rollout-2026-11-01T10-00-00-${SESSION_A}.jsonl`, [sessionMeta(SESSION_A, DEMO_CWD), huge, small]);
+    assert.equal(summary.lines, 3);
+    assert.equal(summary.malformedLines, 1);
+    assert.equal(summary.toolResultChars, 2);
+    assert.equal(summary.largeOutputCount, 0);
+  } finally { rmSync(home, { recursive: true, force: true }); }
+});

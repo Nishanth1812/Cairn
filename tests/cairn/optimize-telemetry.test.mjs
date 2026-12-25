@@ -16,9 +16,9 @@ function makeEnv(home) {
     HOME: home,
     USERPROFILE: home,
     APPDATA: join(home, 'r'),
-    LOCALAPPDATA: join(home, 'l'),
+    LOCALAPPDATA: join(home, 'AppData', 'Local'),
     XDG_CONFIG_HOME: join(home, 'c'),
-    XDG_STATE_HOME: join(home, 's'),
+    XDG_STATE_HOME: join(home, '.local', 'state'),
     XDG_CACHE_HOME: join(home, 'k'),
     WEFT_STATE_DIR: undefined,
     CLAUDE_CODE_SESSION_ID: undefined,
@@ -111,6 +111,23 @@ test('audit --with-cairn-telemetry joins lookup counts read-only from the Cairn 
   } finally {
     rmSync(repo, { recursive: true, force: true, maxRetries: 20, retryDelay: 100 });
     rmSync(home, { recursive: true, force: true, maxRetries: 20, retryDelay: 100 });
+  }
+});
+
+test('audit --with-cairn-telemetry --home reads that home\'s database, never the running user\'s', () => {
+  const home = mkdtempSync(join(base, 'opt-tel-other-'));
+  const user = mkdtempSync(join(base, 'opt-tel-user-'));
+  try {
+    writeClaudeTranscript(home, 'demo-proj', 'ses-other-1');
+    const env = makeEnv(user);
+    execFileSync(process.execPath, ['--no-warnings', BIN, 'init'], { cwd: user, env, encoding: 'utf8' });
+    const res = spawnSync(process.execPath, [OPT_BIN, 'optimize', 'audit', '--consent', '--with-cairn-telemetry', '--home', home, '--json'], { encoding: 'utf8', env: { ...env, WEFT_STATE_DIR: join(user, 'state') } });
+    assert.equal(res.status, 0, res.stderr);
+    const telemetry = JSON.parse(res.stdout).data.cairnTelemetry;
+    assert.equal(telemetry.available, false);
+    assert.ok(telemetry.database.replaceAll('\\', '/').startsWith(home.replaceAll('\\', '/')), telemetry.database);
+  } finally {
+    for (const dir of [home, user]) rmSync(dir, { recursive: true, force: true, maxRetries: 20, retryDelay: 100 });
   }
 });
 

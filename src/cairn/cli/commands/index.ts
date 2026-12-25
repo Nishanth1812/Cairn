@@ -18,7 +18,7 @@ import { getGitRoot, getHeadCommit, getWorkingTreeStatus } from '../../core/gits
 import { computeWorkingTreeFingerprint } from '../../core/fingerprint/hasher.js';
 import { normalizeCanonicalPath } from '../../config/paths.js';
 import { fuzzyFindRepo } from '../../core/registry/repoRegistry.js';
-import { syncClaudeInstructions, CLAUDE_CODE_GUIDELINES, installClaudeHooks, uninstallClaudeHooks } from '../../integrations/claude-code/index.js';
+import { syncClaudeInstructions, CLAUDE_CODE_GUIDELINES, installClaudeHooks, nodeCommand, uninstallClaudeHooks } from '../../integrations/claude-code/index.js';
 import { runHookCommand } from '../hookCommand.js';
 import { syncCodexInstructions, CODEX_GUIDELINES } from '../../integrations/codex/index.js';
 import { checkInstructions } from '../../integrations/instructions.js';
@@ -36,10 +36,11 @@ import { checkIntegrations } from '../../integrations/doctor.js';
 import { runRetrievalBenchmark, type RetrievalQuery } from '../../bench/retrieval.js';
 import { ensureRepoOnboarded, indexWithinLimit } from '../../onboarding/auto.js';
 import { refreshIndex } from '../../indexer/refresh.js';
-import { contextAnswer, formatContext, formatExact, formatReferences, formatSearch, formatSymbols, searchRecord } from '../format.js';
-import { exactMatches, SYMBOL_KINDS, symbolsByKind } from '../../context/lookup.js';
+import { contextAnswer, formatContext, formatExact, formatHit, formatReferences, formatSearch, formatSymbols, searchRecord } from '../format.js';
+import { exactMatches, searchPattern, SYMBOL_KINDS, symbolsByKind } from '../../context/lookup.js';
+import { queryTerms } from '../../context/query.js';
 import { onboardWorkspace } from '../../onboarding/workspace.js';
-import { runVerification } from '../../verification/runner.js';
+import { runVerification, shellCommand } from '../../verification/runner.js';
 import { suggestChecks } from '../../verification/suggest.js';
 import { recordVerification } from '../../memory/taskManager.js';
 import { performance } from 'node:perf_hooks';
@@ -49,12 +50,13 @@ class CommandError extends Error { constructor(message: string, readonly exitCod
 function fail(message: string, code: number): never { throw new CommandError(message, code); }
 const paths = getUserPaths();
 const dbFile = join(paths.state, 'weft.db');
+const PRIVATE_DIR = { recursive: true, mode: 0o700 }; // these folders hold code excerpts and queries
 let databaseElapsed = 0;
 // A group holding one repeated atom, itself repeated: `(a+)+`, `(\w*)*`, `([a-z]+)+`. Such patterns backtrack exponentially on near-miss lines.
 const NESTED_QUANTIFIER = /\((?:\?:)?(?:\\?.|\[[^\]]*\])[+*]\)[+*{]/;
 function checkRegexPattern(pattern: string): void {
-  try { new RegExp(pattern); } catch (error) { fail(`Invalid --regex pattern: ${(error as Error).message}`, 2); }
-  // The match loop is synchronous and cannot be interrupted, so a pattern that backtracks catastrophically is refused up front.
+  try { searchPattern(pattern); } catch (error) { fail(`Invalid --regex pattern: ${(error as Error).message}`, 2); }
+  // The search itself stops at a time limit; the common mistake is refused up front with advice instead of a wait.
   if (NESTED_QUANTIFIER.test(pattern)) fail(`--regex pattern "${pattern}" repeats a quantified group, such as (a+)+, which can take minutes on near-miss lines. Use a+ or a flat pattern instead.`, 2);
 }
 
@@ -70,8 +72,13 @@ function database(required = true): Database.Database {
   return db;
 }
 
+/** Everything before a `--`: words after it are a command or query text, never options. */
+function optionsOf(args: string[]): string[] {
+  const separator = args.indexOf('--');
+  return separator < 0 ? args : args.slice(0, separator);
+}
 function option(args: string[], name: string, fallback?: string): string | undefined {
-  const at = args.indexOf(name);
+  const at = optionsOf(args).indexOf(name);
   if (at < 0) return fallback;
   const value = args[at + 1];
   if (!value || value.startsWith('--')) fail(`${name} requires a value`, 2);
@@ -79,10 +86,10 @@ function option(args: string[], name: string, fallback?: string): string | undef
 }
 function positional(args: string[]): string[] {
   const values: string[] = [];
-  const valued = new Set(['--name', '--limit', '--budget', '--scope', '--since', '--source', '--kind', '--refs', '--query', '--session', '--repo', '--path', '--harness']);
   for (let i = 0; i < args.length; i++) {
     // A valued flag consumes the next word only when it is a value, so `--refs` with no symbol does not swallow `--limit`.
-    if (valued.has(args[i]!)) { if (args[i + 1] !== undefined && !args[i + 1]!.startsWith('--')) i++; continue; }
+    if (args[i] === '--') return [...values, ...args.slice(i + 1)];
+    if (VALUE_FLAGS.has(args[i]!)) { if (args[i + 1] !== undefined && !args[i + 1]!.startsWith('--')) i++; continue; }
     if (!args[i]!.startsWith('--')) values.push(args[i]!);
   }
   return values;
@@ -139,12 +146,6 @@ function duration(value: string | undefined): string | undefined {
   return new Date(Date.now() - Number(match[1]) * factors[match[2]!.toLowerCase()]!).toISOString();
 }
 function isHarness(value: string | undefined): value is Harness { return ['claude-code', 'codex', 'opencode', 't3'].includes(value ?? ''); }
-// One word is already a shell command (the caller quoted it). Several words are argv entries: quote each one that holds whitespace or quotes.
-function shellCommand(words: string[]): string {
-  if (words.length <= 1) return words[0] ?? '';
-  const quote = (word: string) => process.platform === 'win32' ? `"${word.replace(/"/g, '\\"')}"` : `'${word.replace(/'/g, "'\\''")}'`;
-  return words.map((word) => /[\s"']/.test(word) ? quote(word) : word).join(' ');
-}
 function commandOnPath(name: string): boolean {
   const extensions = process.platform === 'win32' ? (process.env.PATHEXT ?? '.EXE;.CMD;.BAT').split(';') : [''];
   return (process.env.PATH ?? '').split(delimiter).some((dir) => extensions.some((extension) => existsSync(join(dir, `${name}${extension}`))));
@@ -161,13 +162,15 @@ export async function runCommand(args: string[], compactOutput = false): Promise
     const db = database();
     try {
       const repo = repoRow(db), status = await getWorkingTreeStatus(root);
-      if (!command || args.includes('--suggest')) return { code: 0, data: await suggestChecks(root, [...status.staged, ...status.unstaged, ...status.untracked]) };
-      const taskArgs = args.slice(1, separator < 0 ? undefined : separator), taskId = option(taskArgs, '--task');
+      if (!command || optionsOf(args).includes('--suggest')) return { code: 0, data: await suggestChecks(root, [...status.staged, ...status.unstaged, ...status.untracked]) };
+      const taskId = option(args, '--task'), timeout = option(args, '--timeout');
+      const timeoutMs = timeout === undefined ? undefined : requireCount(timeout, '--timeout', 120) * 1000;
+      if (timeoutMs && timeoutMs > 2 ** 31 - 1) fail('--timeout is too large; the limit is 2147483 seconds.', 2); // the longest timer Node can set
       let task = taskId ? db.prepare('SELECT id FROM tasks WHERE id = ? AND repo_id = ?').get(taskId, repo.id) as { id: string } | undefined
         : db.prepare("SELECT id FROM tasks WHERE repo_id = ? AND status = 'active' ORDER BY updated_at DESC LIMIT 1").get(repo.id) as { id: string } | undefined;
       if (taskId && !task) fail(`Task not found for this repository: ${taskId}`, 3);
       if (!task) task = createTask(db, repo.id, 'Verification');
-      const record = await runVerification(root, command);
+      const record = await runVerification(root, command, { timeoutMs });
       if (!db.prepare('SELECT 1 FROM checkpoints WHERE task_id = ? LIMIT 1').get(task.id)) {
         const current = await getWorkingTreeStatus(root), fingerprint = computeWorkingTreeFingerprint(current, await getHeadCommit(root) ?? '', current.branch);
         saveCheckpoint(db, { taskId: task.id, workingTreeFingerprint: fingerprint, objective: '', status: 'active', findings: [], decisions: [], verification: [], nextAction: '' });
@@ -177,7 +180,7 @@ export async function runCommand(args: string[], compactOutput = false): Promise
     } finally { db.close(); }
   }
   if (group === 'init') {
-    await mkdir(paths.config, { recursive: true }); await mkdir(paths.instructions, { recursive: true }); await mkdir(paths.state, { recursive: true }); await mkdir(paths.cache, { recursive: true });
+    for (const dir of [paths.config, paths.instructions, paths.state, paths.cache]) await mkdir(dir, PRIVATE_DIR);
     const config = await loadConfig();
     if (!existsSync(join(paths.config, 'config.json'))) await saveConfig(config);
     const db = database(false); db.close();
@@ -226,7 +229,7 @@ export async function runCommand(args: string[], compactOutput = false): Promise
   if (group === 'hooks') {
     const options = { projectRoot: process.cwd(), home: process.env.HOME ?? process.env.USERPROFILE, global: args.includes('--global'), dryRun: args.includes('--dry-run') };
     // Calling node on the real CLI path skips the npm shim (~270ms per hook on Windows); --portable keeps plain `weft`.
-    if (sub === 'install') return { code: 0, data: await installClaudeHooks({ ...options, toolHints: args.includes('--tool-hints'), bin: args.includes('--portable') || !process.argv[1] ? 'cairn context' : `node "${realpathSync(resolve(process.argv[1])).replace(/\\/g, '/')}"` }) };
+    if (sub === 'install') return { code: 0, data: await installClaudeHooks({ ...options, toolHints: args.includes('--tool-hints'), bin: args.includes('--portable') || !process.argv[1] ? 'cairn context' : nodeCommand(realpathSync(resolve(process.argv[1]))) }) };
     if (sub === 'uninstall') return { code: 0, data: await uninstallClaudeHooks(options) };
     fail('Use `cairn context hooks install|uninstall [--global] [--dry-run]`.', 2);
   }
@@ -303,41 +306,41 @@ export async function runCommand(args: string[], compactOutput = false): Promise
   }
   if (group === 'search' || group === 'context') {
     // `--refs <symbol>` takes the symbol inline; `search "<symbol>" --refs`, the form agents were taught, takes it from the query words.
-    const refsAt = args.indexOf('--refs');
+    const options = optionsOf(args), refsAt = options.indexOf('--refs');
     const refsMode = refsAt >= 0;
-    const refsInline = refsMode && args[refsAt + 1] !== undefined && !args[refsAt + 1]!.startsWith('--') ? args[refsAt + 1] : undefined;
+    const refsInline = refsMode && options[refsAt + 1] !== undefined && !options[refsAt + 1]!.startsWith('--') ? options[refsAt + 1] : undefined;
     if (refsMode && group !== 'search') fail('--refs is available with search only.', 2);
     const values = positional(args.slice(1));
     if (!values.length && refsInline === undefined) fail(refsMode ? 'Usage: cairn context search --refs <symbol> [repo], or cairn context search "<symbol>" --refs [repo]' : `Usage: cairn context ${group} <query> [repo]`, 2);
-    await mkdir(paths.state, { recursive: true }); // first use on a fresh machine needs no separate init
+    await mkdir(paths.state, PRIVATE_DIR); // first use on a fresh machine needs no separate init
     const db = database(false); try {
       const explicitRepo = option(args, '--repo');
       const last = values.at(-1);
       const cwdRepo = (() => { try { return repoRow(db); } catch { return undefined; } })();
       const namesRepo = !explicitRepo && last !== undefined && values.length > (refsInline !== undefined ? 0 : 1) && !!db.prepare('SELECT 1 FROM repositories WHERE display_name = ? OR id = ?').get(last, last);
-      // Inside a registered checkout the trailing word is part of the query ("user login" run in repo login searches both words); elsewhere it selects the repo.
-      const repoIndex = namesRepo && !cwdRepo ? values.length - 1 : -1;
+      // Inside any git checkout the trailing word is part of the query ("user login" run in repo login searches both words); elsewhere it selects the repo.
+      const checkout = gitRootOf(process.cwd()), insideGit = existsSync(join(checkout, '.git'));
+      const repoIndex = namesRepo && !insideGit ? values.length - 1 : -1;
       const repoArg = explicitRepo ?? (repoIndex < 0 ? undefined : values[repoIndex]);
       const query = refsInline ?? values.filter((_value, index) => index !== repoIndex).join(' ');
       if (!query) fail(`Usage: cairn context ${group} <query> [repo]`, 2);
-      if (group === 'search' && args.includes('--regex')) checkRegexPattern(query); // before any indexing: a bad pattern costs nothing
+      if (group === 'search' && options.includes('--regex')) checkRegexPattern(query); // before any indexing: a bad pattern costs nothing
       const indexingNotices: string[] = []; // lines printed as warnings with the result, not failures
-      if (namesRepo && cwdRepo) indexingNotices.push(`"${last}" is part of the query because this folder is inside ${cwdRepo.display_name}; use --repo ${last} to search that repository.`);
-      if (namesRepo && !cwdRepo) indexingNotices.push(`Searching repository ${last}: the last word was taken as the repository name. Use --repo to choose another.`);
+      if (namesRepo && insideGit) indexingNotices.push(`"${last}" is part of the query because this folder is inside ${cwdRepo?.display_name ?? basename(checkout)}; use --repo ${last} to search that repository.`);
+      if (namesRepo && !insideGit) indexingNotices.push(`Searching repository ${last}: the last word was taken as the repository name. Use --repo to choose another.`);
       let repos: Array<ReturnType<typeof repoRow>>;
       try { repos = [repoRow(db, repoArg)]; } catch (error) {
         // An unregistered git checkout (a new clone or worktree) is registered and indexed on first use instead of failing.
         if (repoArg) throw error;
-        const onboarding = await ensureRepoOnboarded(process.cwd(), { spawnIndex: false });
-        if ('reason' in onboarding && onboarding.reason === 'not-git') {
+        if (!insideGit) {
           // A plain folder that holds repos (a workspace) is searched across all of them.
           repos = (await onboardWorkspace(db, process.cwd(), { spawnIndex: false })).map((child) => repoRow(db, child.id));
           if (!repos.length) throw error;
-        } else if ('reason' in onboarding && onboarding.reason === 'registered') {
-          // Another process completed first-use registration after this lookup's initial repoRow read.
-          repos = [repoRow(db, undefined)];
         } else {
-          if (!onboarding.onboarded) throw error;
+          const onboarding = await ensureRepoOnboarded(process.cwd(), { spawnIndex: false });
+          const reason = 'reason' in onboarding ? onboarding.reason : undefined; // 'registered': another process finished first
+          if (reason === 'disabled') fail(`${checkout} is not registered, and automatic registration is off. Run \`cairn context repos register\` here, or \`cairn context auto on\`.`, 3);
+          if (reason === 'protected') fail(`${checkout} is a home, system or temporary folder, which is not indexed automatically. Run \`cairn context repos register\` here to index it anyway.`, 3);
           repos = [repoRow(db, undefined)];
         }
       }
@@ -372,18 +375,20 @@ export async function runCommand(args: string[], compactOutput = false): Promise
       const sessionId = process.env.CLAUDE_CODE_SESSION_ID;
       const session = sessionId ? `${sessionId}-` : null;
       // Tokens are counted on what the agent receives: the printed text, or the JSON payload under --json.
-      const respond = <T>(data: T, shown: string, found: Array<{ path: string }> = [], omitted = 0): Result => {
+      const respond = <T>(data: T, text: string, found: Array<{ path: string }> = [], omitted = 0): Result => {
+        const shown = text || (refsMode ? `No references. --refs needs a symbol defined in the repository; for any other text use search --exact "${query}".` : 'No matches.');
         reportTiming('query_pack', performance.now() - queryStarted);
         try { recordToolCall(db, { repoId: multi ? null : repos[0]!.id, tool: group, session, returnedTokens: estimateTokens(compactOutput ? shown : JSON.stringify(data)), ms: Math.round(performance.now() - queryStarted), query: redactSafe(query), paths: multi ? undefined : [...new Set(found.map((item) => item.path))] }); }
         catch (error) { if (isStorageError(error)) throw storageFailure(paths.state, error, 64 * 1024); /* Other telemetry failures must not interrupt the session. */ }
         const warnings = [...indexingNotices, ...(omitted ? [`${omitted} more results omitted (raise --limit or --budget)`] : [])];
-        return { code: 0, data, ...(warnings.length ? { warnings } : {}) };
+        return { code: 0, data: compactOutput && group === 'search' ? shown : data, ...(warnings.length ? { warnings } : {}) };
       };
       const limit = requireCount(option(args, '--limit'), '--limit', refsMode ? 100 : 20);
       const budget = requireCount(option(args, '--budget'), '--budget', group === 'context' ? 1000 : 1500);
       // Every lookup mode stops at the token budget, so a broad query cannot return tens of thousands of tokens; the first item always fits.
       const fit = <T>(items: T[], text: (item: T) => string): T[] => { let used = 0; const kept: T[] = []; for (const item of items) { used += estimateTokens(text(item)); if (kept.length && used > budget) break; kept.push(item); } return kept; };
-      const rankedHits = (count: number) => repos.flatMap((repo) => rankCandidates(searchChunks(db, repo.id, query, count), query).map((hit) => prefixed(repo, hit))).sort((a, b) => b.score - a.score);
+      // Always ranks a wide set of candidates, so --limit only cuts the list and never changes its order.
+      const rankedHits = () => repos.flatMap((repo) => rankCandidates(searchChunks(db, repo.id, query, Math.max(100, limit)), query).map((hit) => prefixed(repo, hit))).sort((a, b) => b.score - a.score);
       if (group === 'search' && refsMode) {
         // Inline form: only an optional repo may follow. Query-word form: exactly one word is the symbol, plus an optional repo.
         const extra = values.length - (repoIndex < 0 ? 0 : 1);
@@ -391,13 +396,15 @@ export async function runCommand(args: string[], compactOutput = false): Promise
         const all = repos.flatMap((repo) => searchReferences(db, repo.id, query).map((hit) => prefixed(repo, hit)));
         const shown = fit(all.slice(0, limit), (hit) => `${hit.path}:${hit.line} [${hit.referenceKind}] ${hit.groupName}`);
         const formatted = formatReferences(shown, all.length);
-        return respond(compactOutput ? formatted : shown, formatted, shown, all.length - shown.length);
+        return respond(shown, formatted, shown, all.length - shown.length);
       }
-      if (group === 'search' && (args.includes('--exact') || args.includes('--regex'))) {
-        const regex = args.includes('--regex'), within = option(args, '--path')?.replace(/\\/g, '/').toLowerCase();
-        const all = repos.flatMap((repo) => exactMatches(db, repo.id, query, regex).map((match) => prefixed(repo, match))).filter((match) => !within || match.path.toLowerCase().includes(within)), shownMatches = fit(all.slice(0, requireCount(option(args, '--limit'), '--limit', 100)), (match) => formatExact([match], 1));
+      if (group === 'search' && (options.includes('--exact') || options.includes('--regex'))) {
+        const regex = options.includes('--regex'), within = option(args, '--path')?.replace(/\\/g, '/').toLowerCase();
+        const all = repos.flatMap((repo) => exactMatches(db, repo.id, query, { regex, within, pathPrefix: multi ? `${repo.display_name}/` : '' }).map((match) => prefixed(repo, match)));
+        // This mode promises every match, so only a budget the caller asked for cuts it below --limit.
+        const limited = all.slice(0, requireCount(option(args, '--limit'), '--limit', 100)), shownMatches = option(args, '--budget') === undefined ? limited : fit(limited, (match) => formatExact([match], 1));
         const formatted = formatExact(shownMatches, all.length, all.slice(shownMatches.length));
-        return respond(compactOutput ? formatted : shownMatches, formatted, shownMatches, all.length - shownMatches.length);
+        return respond(shownMatches, formatted, shownMatches, all.length - shownMatches.length);
       }
       const kind = group === 'search' ? option(args, '--kind') : undefined;
       if (kind) {
@@ -405,28 +412,26 @@ export async function runCommand(args: string[], compactOutput = false): Promise
         // The query's words narrow the list to matching names or paths; `*` lists every symbol of the kind.
         const terms = query === '*' ? [] : (query.match(/[\p{L}\p{N}_]+/gu) ?? []);
         const all = repos.flatMap((repo) => symbolsByKind(db, repo.id, kind, terms).map((hit) => prefixed(repo, hit))), shownHits = fit(all.slice(0, requireCount(option(args, '--limit'), '--limit', 100)), (hit) => formatSymbols([hit], 1));
-        return respond(compactOutput ? formatSymbols(shownHits, all.length) : shownHits, formatSymbols(shownHits, all.length), shownHits, all.length - shownHits.length);
+        return respond(shownHits, formatSymbols(shownHits, all.length), shownHits, all.length - shownHits.length);
       }
-      const definitionTerms = new Set(query.toLocaleLowerCase().split(/[^\p{L}\p{N}_]+/u).filter(Boolean));
-      let inferredKind: string | undefined;
-      if (group === 'search' && (definitionTerms.has('definition') || definitionTerms.has('definitions'))) {
-        for (const symbolKind of SYMBOL_KINDS) if (definitionTerms.has(symbolKind) || definitionTerms.has(symbolKind === 'class' ? 'classes' : `${symbolKind}s`)) { inferredKind = symbolKind; break; }
-      }
+      const words = queryTerms(query), kindOf = (word: string) => SYMBOL_KINDS.find((symbolKind) => [symbolKind, `${symbolKind}s`, `${symbolKind}es`].includes(word.toLocaleLowerCase()));
+      const isDefinitionWord = (word: string) => /^definitions?$/i.test(word);
+      const inferredKind = group === 'search' && words.some(isDefinitionWord) ? words.map(kindOf).find(Boolean) : undefined;
       if (inferredKind) {
-        const terms = (query.match(/[\p{L}\p{N}_]+/gu) ?? []).filter((term) => !['class', 'classes', 'function', 'functions', 'definition', 'definitions', 'in', 'the', 'a', 'an'].includes(term.toLocaleLowerCase()));
+        const terms = words.filter((term) => !kindOf(term) && !isDefinitionWord(term));
         const pathTerms = terms.filter((term) => /^(?:frontend|backend|app|routes?|pages?|components?)$/i.test(term));
         const all = repos.flatMap((repo) => symbolsByKind(db, repo.id, inferredKind, terms).filter((hit) => pathTerms.every((term) => hit.path.toLocaleLowerCase().includes(term.toLocaleLowerCase()))).map((hit) => prefixed(repo, hit))), shownHits = fit(all.slice(0, requireCount(option(args, '--limit'), '--limit', 100)), (hit) => formatSymbols([hit], 1));
-        return respond(compactOutput ? formatSymbols(shownHits, all.length) : shownHits, formatSymbols(shownHits, all.length), shownHits, all.length - shownHits.length);
+        return respond(shownHits, formatSymbols(shownHits, all.length), shownHits, all.length - shownHits.length);
       }
       if (group === 'search') {
-        const ranked = rankedHits(limit);
-        const hits = fit(ranked.filter((hit, index) => ranked.findIndex(other => other.path === hit.path) === index).slice(0, limit), (hit) => formatSearch([hit], query));
+        const ranked = rankedHits();
+        const hits = fit(ranked.filter((hit, index) => ranked.findIndex(other => other.path === hit.path) === index).slice(0, limit), (hit) => formatHit(hit, query));
         const total = repos.reduce((count, repo) => count + countSearchFiles(db, repo.id, query), 0);
         const omitted = Math.max(0, total - hits.length);
         const formatted = `${formatSearch(hits, query)}${omitted ? `\n\n... ${omitted} more results (raise --limit or --budget)` : ''}`;
-        return respond(compactOutput ? formatted : hits.map((hit) => searchRecord(hit, query)), formatted, hits, omitted);
+        return respond(hits.map((hit) => searchRecord(hit, query)), formatted, hits, omitted);
       }
-      const results = rankedHits(100);
+      const results = rankedHits();
       const contextPaths = new Set(results.filter((hit, index) => results.findIndex(other => other.path === hit.path) === index).slice(0, 2).map(hit => hit.path));
       const contextHits = compactOutput ? results.filter(hit => contextPaths.has(hit.path)) : results;
       const packed = packContext(contextHits, budget, query);
@@ -461,7 +466,7 @@ export async function runCommand(args: string[], compactOutput = false): Promise
   if (group === 'intent') {
     const path = join(paths.instructions, 'intent.md');
     if (sub === 'show') { if (!existsSync(path)) fail('intent.md is missing. Run `cairn context init` first.', 3); return { code: 0, data: parseIntent(await readFile(path, 'utf8')) }; }
-    if (sub === 'edit') { await mkdir(paths.instructions, { recursive: true }); if (!existsSync(path)) await writeFile(path, generateDefaultIntent(), 'utf8'); const editor = process.env.EDITOR ?? process.env.VISUAL; if (!editor) fail('$EDITOR is not set.', 3); await new Promise<void>((resolvePromise, reject) => { const child = spawn(editor, [path], { stdio: 'inherit' }); child.once('error', reject); child.once('exit', (code: number | null) => code === 0 ? resolvePromise() : reject(new Error(`Editor exited with code ${code}`))); }); return { code: 0, data: { path } }; }
+    if (sub === 'edit') { await mkdir(paths.instructions, PRIVATE_DIR); if (!existsSync(path)) await writeFile(path, generateDefaultIntent(), 'utf8'); const editor = process.env.EDITOR ?? process.env.VISUAL; if (!editor) fail('$EDITOR is not set.', 3); await new Promise<void>((resolvePromise, reject) => { const child = spawn(editor, [path], { stdio: 'inherit' }); child.once('error', reject); child.once('exit', (code: number | null) => code === 0 ? resolvePromise() : reject(new Error(`Editor exited with code ${code}`))); }); return { code: 0, data: { path } }; }
     fail('Use `cairn context intent show|edit`.', 2);
   }
   if (group === 'health') { const db = database(); try { const repo = repoRow(db, positional(args.slice(1))[0]); const data = await checkRepoHealth(repo.root_path); return { code: findings(data) ? 4 : 0, data, warnings: findings(data) ? ['Health findings were reported.'] : [] }; } finally { db.close(); } }
@@ -500,10 +505,11 @@ export async function runCommand(args: string[], compactOutput = false): Promise
     if (!note || !['miss', 'bad_output', 'error'].includes(kind ?? '') || !query) fail('Usage: cairn context feedback "<what went wrong>" --kind miss|bad_output|error --query "<the cairn context search you ran>" [--session <key>] [--repo <name>]', 2);
     if (note.length < 20 || note.split(/\s+/).length < 4) fail('Feedback needs what went wrong in at least four words and 20 characters, e.g. the query and what came back.', 2); // a one-word note carries no information for the review loop
     const db = database(); try {
-      // Feedback must answer a lookup this Claude session really ran through Cairn Context, so a made-up query cannot be filed as evidence. Session keys are "<session id>-<agent id>"; lookups record "<session id>-".
+      // Feedback must answer a lookup this Claude session really ran through Cairn Context, so a made-up query cannot be filed as evidence.
+      // Lookups record "<session id>-". A key may also carry an agent id, and either id can hold hyphens, so compare by prefix.
       // Without a session key (Codex has none) the search must have run in the last hour.
       const ran = session
-        ? db.prepare("SELECT 1 FROM tool_calls WHERE tool IN ('search', 'context') AND query = ? AND session = ? LIMIT 1").get(redactSafe(query), `${session.replace(/-[^-]*$/, '')}-`)
+        ? db.prepare("SELECT 1 FROM tool_calls WHERE tool IN ('search', 'context') AND query = ? AND session <> '' AND substr(?, 1, length(session)) = session LIMIT 1").get(redactSafe(query), `${session}-`)
         : db.prepare("SELECT 1 FROM tool_calls WHERE tool IN ('search', 'context') AND query = ? AND observed_at >= ? LIMIT 1").get(redactSafe(query), new Date(Date.now() - 60 * 60 * 1000).toISOString());
       if (!ran) fail('No Cairn Context search or context with that query ran in this session. Run cairn context search "<query>" first, then file the feedback with the same --query.', 3);
       const returned = db.prepare("SELECT paths FROM tool_calls WHERE tool IN ('search', 'context') AND query = ? ORDER BY id DESC LIMIT 1").get(redactSafe(query!)) as { paths: string | null } | undefined;
@@ -521,8 +527,8 @@ export async function runCommand(args: string[], compactOutput = false): Promise
         ? `Adoption: ${stats.adoption.percent == null ? 'incomplete (native sweep counts require --tool-hints)' : `${stats.adoption.percent}%`} of observed lookups through Cairn Context (${stats.adoption.weftCalls} search/context, ${stats.adoption.nativeCalls ?? 'unavailable'} Grep/Glob/Bash search/whole-file Read)
 Cairn Context returned: ${stats.toolTokens.returned} tokens
 Prompt hook: ${stats.promptHook.injections} injections, ${stats.promptHook.returned} tokens
-Read a returned file after a lookup: ${stats.quality.followThroughPercent == null ? 'n/a (no lookups with recorded paths yet)' : `${stats.quality.followThroughPercent}%`}
-Fell back to a sweep after a lookup: ${stats.quality.fallbackPercent == null ? 'n/a' : `${stats.quality.fallbackPercent}%`}; feedback filed: ${stats.quality.feedback.miss} miss, ${stats.quality.feedback.bad_output} bad output, ${stats.quality.feedback.error} error`
+Read a returned file after a lookup: ${stats.observability.followThroughPercent === 'measured' ? `${stats.quality.followThroughPercent}%` : 'n/a (needs --tool-hints)'}
+Fell back to a sweep after a lookup: ${stats.observability.fallbackPercent === 'measured' ? `${stats.quality.fallbackPercent}%` : 'n/a (needs --tool-hints)'}; feedback filed: ${stats.quality.feedback.miss} miss, ${stats.quality.feedback.bad_output} bad output, ${stats.quality.feedback.error} error`
         : stats };
     } finally { db.close(); }
   }
@@ -547,7 +553,8 @@ Fell back to a sweep after a lookup: ${stats.quality.fallbackPercent == null ? '
       const rows = db.prepare(`SELECT g.id FROM index_generations g LEFT JOIN repo_index_state s ON s.repo_id = g.repo_id
         WHERE g.id != COALESCE(s.active_generation, -1) AND (g.status != 'ready' OR datetime(g.completed_at) < datetime('now', '-7 days'))
         AND g.id NOT IN (SELECT id FROM index_generations newer WHERE newer.repo_id = g.repo_id AND newer.status = 'ready' AND newer.id != COALESCE(s.active_generation, -1) ORDER BY newer.id DESC LIMIT 1)`).all() as Array<{ id: number }>;
-      const oldTelemetry = scope === 'all' ? (db.prepare("SELECT (SELECT COUNT(*) FROM tool_calls WHERE datetime(observed_at) < datetime('now', '-90 days')) + (SELECT COUNT(*) FROM usage_events WHERE datetime(observed_at) < datetime('now', '-90 days')) AS count").get() as { count: number }).count : 0;
+      const { retentionDays } = await loadConfig();
+      const oldTelemetry = scope === 'all' ? (db.prepare('SELECT COUNT(*) AS count FROM tool_calls WHERE observed_at < ?').get(new Date(Date.now() - retentionDays * 86_400_000).toISOString()) as { count: number }).count : 0;
       const dryRun = args.includes('--dry-run');
       if (!dryRun && !args.includes('--yes')) fail('Confirmation required; rerun with --yes.', 5);
       let maintenance;
@@ -555,9 +562,8 @@ Fell back to a sweep after a lookup: ${stats.quality.fallbackPercent == null ? '
         const del = db.prepare('DELETE FROM index_generations WHERE id = ?');
         db.transaction(() => {
           for (const row of rows) del.run(row.id);
-          if (scope === 'all') { db.prepare("DELETE FROM tool_calls WHERE datetime(observed_at) < datetime('now', '-90 days')").run(); db.prepare("DELETE FROM usage_events WHERE datetime(observed_at) < datetime('now', '-90 days')").run(); }
         })();
-        if (scope === 'all') maintenance = runMaintenance(db, paths.state, { retentionDays: (await loadConfig()).retentionDays });
+        if (scope === 'all') maintenance = runMaintenance(db, paths.state, { retentionDays });
         db.exec('VACUUM');
       }
       return { code: 0, data: { removed: dryRun ? 0 : rows.length + oldTelemetry, planned: rows.length + oldTelemetry, dryRun, ...(maintenance ? { maintenance } : {}) } };
@@ -573,8 +579,8 @@ Fell back to a sweep after a lookup: ${stats.quality.fallbackPercent == null ? '
   fail(`Unknown command: ${group ?? ''}`, 2);
 }
 
-const VALUE_FLAGS = new Set(['--name', '--limit', '--budget', '--scope', '--since', '--source', '--suite', '--harness', '--repo', '--tasks', '--repeat', '--task', '--kind', '--refs', '--query', '--session', '--path']);
-export const KNOWN_FLAGS = new Set([...VALUE_FLAGS, '--force', '--repair', '--dry-run', '--keep-data', '--interactive', '--yes', '--global', '--suggest', '--uninstall', '--portable', '--exact', '--regex', '--all', '--tool-hints', '--hooks']);
+const VALUE_FLAGS = new Set(['--name', '--limit', '--budget', '--scope', '--since', '--source', '--harness', '--repo', '--task', '--timeout', '--kind', '--refs', '--query', '--session', '--path']);
+export const KNOWN_FLAGS = new Set([...VALUE_FLAGS, '--force', '--repair', '--dry-run', '--yes', '--global', '--suggest', '--uninstall', '--portable', '--exact', '--regex', '--all', '--tool-hints', '--hooks']);
 
 function validateFlags(args: string[]): void {
   const valueFlags = VALUE_FLAGS;

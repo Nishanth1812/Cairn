@@ -1,10 +1,11 @@
 // Black-box test of `doctor`: an output-compression hook in the Claude Code settings is reported, since it hides code from Read.
 import assert from 'node:assert/strict';
-import { execFileSync } from 'node:child_process';
+import { execFileSync, spawnSync } from 'node:child_process';
 import { mkdirSync, mkdtempSync, rmSync, writeFileSync } from 'node:fs';
 import { tmpdir } from 'node:os';
 import { join, resolve } from 'node:path';
 import { after, before, test } from 'node:test';
+import { stateDbPath } from './stateDb.mjs';
 
 const BIN = resolve('dist/context.js');
 const home = mkdtempSync(join(tmpdir(), 'cairn-home-'));
@@ -19,4 +20,17 @@ test('doctor is silent about compression until a caveman hook is configured', ()
   mkdirSync(join(home, '.claude'), { recursive: true });
   writeFileSync(join(home, '.claude', 'settings.json'), JSON.stringify({ hooks: { PostToolUse: [{ hooks: [{ type: 'command', command: 'caveman shrink-hook' }] }] } }));
   assert.match(doctor(), /output compression: conflict .*body elided/);
+});
+
+test('cairn doctor passes its arguments on', () => {
+  const cairn = (...args) => spawnSync('node', ['--no-warnings', resolve('bin/cairn.mjs'), 'doctor', ...args], { env, encoding: 'utf8' });
+  assert.equal(JSON.parse(cairn('--json').stdout).data.database, 'ok');
+  assert.match(cairn('--help').stdout, /Usage/i);
+  assert.notEqual(cairn('--no-such-flag').status, 0, 'an unknown flag is not silently ignored');
+  // --repair moves a damaged database aside; without it the damage is only reported.
+  writeFileSync(stateDbPath(home), 'not a database');
+  assert.notEqual(cairn().status, 0);
+  const repaired = cairn('--repair', '--json');
+  assert.equal(repaired.status, 0, repaired.stderr);
+  assert.ok(JSON.parse(repaired.stdout).data.repairedFrom);
 });

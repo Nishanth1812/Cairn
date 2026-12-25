@@ -38,7 +38,7 @@ export function openDatabase(stateDir: string = getUserPaths().state, options: O
     try { db.pragma(`busy_timeout = ${busyTimeoutMs}`); return db; }
     catch (error) { db.close(); throw error; }
   }
-  if (path !== ':memory:') mkdirSync(stateDir, { recursive: true });
+  if (path !== ':memory:') mkdirSync(stateDir, { recursive: true, mode: 0o700 }); // holds code excerpts and queries
   const db = new Database(path);
   try {
     db.pragma(`busy_timeout = ${busyTimeoutMs}`);

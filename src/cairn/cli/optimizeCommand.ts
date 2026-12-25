@@ -356,7 +356,7 @@ export async function runOptimize(argv: string[]): Promise<number> {
       const withTelemetry = flags.includes('--with-cairn-telemetry');
       if (withTelemetry && host !== 'claude-code') throw new OptimizeError('--with-cairn-telemetry is available for the claude-code host only.', 2, 'invalid_arguments');
       const report = await runAudit({ home, project, sessionId, maxSessions, host, recent: flags.includes('--recent'), perSession: withTelemetry });
-      const telemetry = withTelemetry ? await cairnTelemetry(report.sessions ?? []) : undefined;
+      const telemetry = withTelemetry ? await cairnTelemetry(report.sessions ?? [], option('--home')) : undefined;
       if (json) return { code: 0, data: telemetry ? { ...report, cairnTelemetry: telemetry } : report };
       return { code: 0, data: summaryText(report) + (telemetry ? `\n\n${telemetryText(telemetry)}` : '') };
     }

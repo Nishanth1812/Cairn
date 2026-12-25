@@ -5,6 +5,7 @@ import { createHash } from 'node:crypto';
 import { homedir } from 'node:os';
 import { dirname, join, resolve } from 'node:path';
 import { getUserPaths } from '../config/paths.js';
+import { writeAtomic } from '../core/atomicWrite.js';
 import { HOOK_BUSY_TIMEOUT_MS, openDatabase } from '../storage/db.js';
 import { CHECKPOINT_FILE_CAP } from '../storage/maintenance.js';
 import { migrate } from '../storage/migrator.js';
@@ -45,7 +46,7 @@ const realGitState: GitState = (() => {
           else if (entry[0] === '1' || entry[0] === '2' || entry[0] === 'u') {
             const x = entry[2] ?? '.', y = entry[3] ?? '.';
             if (x !== '.') staged.push(entry.split(' ').slice(entry[0] === '1' ? 8 : entry[0] === '2' ? 9 : 10).join(' '));
-            if (y !== '.' && x === '.') unstaged.push(entry.split(' ').slice(entry[0] === '1' ? 8 : entry[0] === '2' ? 9 : 10).join(' '));
+            if (y !== '.') unstaged.push(entry.split(' ').slice(entry[0] === '1' ? 8 : entry[0] === '2' ? 9 : 10).join(' '));
             if (entry[0] === '2') i++;
           }
         }
@@ -94,6 +95,9 @@ function latestTask(db: Database.Database, repoId: string) {
 // The session-start context stays within this many tokens; when it does not fit, the least useful lines go first.
 const CONTEXT_TOKEN_BUDGET = 400;
 
+/** Repo-controlled text goes into the agent's context: control characters and line breaks become a space, and the length is capped. */
+export const plain = (text: string, max: number): string => text.replace(/[\p{Cc}\u2028\u2029]+/gu, ' ').slice(0, max);
+
 export async function runSessionStartHook(options: { cwd?: string; stateDir: string; gitState?: GitState; gitRoot?: (cwd: string) => Promise<string | null>; writeIndexMarker?: boolean; disableDetachedIndex?: boolean; budgetMs?: number }): Promise<string> {
   const result = await runHookSafely(async () => {
     const cwd = resolve(options.cwd ?? process.cwd());
@@ -117,21 +121,21 @@ export async function runSessionStartHook(options: { cwd?: string; stateDir: str
       const fingerprint = computeWorkingTreeFingerprint(status, headId, status.branch);
       const task = latestTask(db, repo.id);
       // Lines are kept in priority order: Repo and the search instruction always stay; under the budget, Files goes first, then Tests, Next, Resume.
-      const lines: Array<{ text: string; dropRank: number }> = [{ text: `Repo ${repo.name} | ${status.branch} | ${status.clean ? 'clean' : `dirty: ${status.staged.length + status.unstaged.length + status.untracked.length} files`}`, dropRank: Infinity }];
+      const lines: Array<{ text: string; dropRank: number }> = [{ text: `Repo ${plain(repo.name, 100)} | branch: ${JSON.stringify(plain(status.branch, 100))} | ${status.clean ? 'clean' : `dirty: ${new Set([...status.staged, ...status.unstaged, ...status.untracked]).size} files`}`, dropRank: Infinity }];
       if (task) {
         const resumed = resumeTask(db, task.id, fingerprint);
         const checkpoint = resumed.checkpoint;
         if (checkpoint) {
-          const objective = (checkpoint.objective || task.title).replace(/\s+/g, ' ').slice(0, 100);
+          const objective = plain((checkpoint.objective || task.title).replace(/\s+/g, ' '), 100);
           lines.push({ text: `Resume: ${redactSafe(objective)}${resumed.isStale ? ' (stale)' : ''}`, dropRank: 3 });
-          if (checkpoint.nextAction) lines.push({ text: `Next: ${redactSafe(checkpoint.nextAction.replace(/\s+/g, ' ').slice(0, 100))}`, dropRank: 2 });
+          if (checkpoint.nextAction) lines.push({ text: `Next: ${redactSafe(plain(checkpoint.nextAction.replace(/\s+/g, ' '), 100))}`, dropRank: 2 });
           const verification = latestVerification(db, task.id);
-          if (verification) lines.push({ text: `Tests: ${verification.exitCode === 0 ? 'passed' : `FAILED (exit ${verification.exitCode})`} ${verification.command.slice(0, 100)}`, dropRank: 1 });
+          if (verification) lines.push({ text: `Tests: ${verification.exitCode === 0 ? 'passed' : `FAILED (exit ${verification.exitCode})`} ${plain(verification.command, 100)}`, dropRank: 1 });
           const checkpointFiles = checkpoint.decisions.flatMap((decision) => {
             try { const parsed = JSON.parse(decision) as { changedFiles?: string[] }; return parsed.changedFiles ?? []; } catch { return []; }
           });
           const files = [...new Set([...status.staged, ...status.unstaged, ...status.untracked, ...checkpointFiles])].slice(0, 3);
-          if (files.length) lines.push({ text: `Files: ${files.join(', ')}`, dropRank: 0 });
+          if (files.length) lines.push({ text: `Files: ${files.map((file) => plain(file, 200)).join(', ')}`, dropRank: 0 });
         }
       }
       lines.push({ text: 'Before any search across files, use `cairn context "<question>"`, or `cairn context search "<term>" --exact|--regex` for every match; then Read with offset and limit.', dropRank: Infinity });
@@ -201,47 +205,62 @@ export async function logHookFailure(stateDir: string, error: unknown): Promise<
 }
 
 type Settings = { hooks?: Partial<Record<Event, Array<{ matcher?: string; hooks?: Array<Record<string, unknown>> }>>>; [key: string]: unknown };
+/** `node "<path>"` for a hook command. Hosts run it in a POSIX shell, where `$`, backtick, `"` and `\` stay live inside double quotes. */
+export function nodeCommand(path: string): string {
+  const portable = process.platform === 'win32' ? path.replace(/\\/g, '/') : path;
+  return `node "${portable.replace(/["$`\\]/g, '\\$&')}"`;
+}
 function hookEntry(event: Event, bin: string) { return { matcher: event === 'PreToolUse' ? 'Bash|PowerShell|Grep|Glob|Read' : '', hooks: [{ type: 'command', command: `${bin} hook ${event === 'SessionStart' ? 'session-start' : event === 'UserPromptSubmit' ? 'user-prompt-submit' : event === 'PreToolUse' ? 'pre-tool-use' : event === 'Stop' ? 'stop' : 'pre-compact'} # ${MARKER}` }] }; }
 function isWeftHook(hook: Record<string, unknown>) { return typeof hook.command === 'string' && hook.command.includes(`# ${MARKER}`); }
+type Entry = { matcher?: string; hooks?: Array<Record<string, unknown>> };
+// Only an entry that removing Cairn's hook emptied is dropped; anything else, with or without a `hooks` array, is the user's.
+function withoutWeftHooks(entry: Entry): Entry[] {
+  if (!Array.isArray(entry?.hooks)) return [entry];
+  const kept = entry.hooks.filter((hook) => !isWeftHook(hook));
+  return kept.length === entry.hooks.length ? [entry] : kept.length ? [{ ...entry, hooks: kept }] : [];
+}
+/** settings.json without the byte-order mark PowerShell 5 writes (JSON.parse rejects it), or undefined when there is no file. */
+export async function readSettingsText(path: string): Promise<string | undefined> {
+  try { return (await readFile(path, 'utf8')).replace(/^\uFEFF/, ''); }
+  catch (error) { if ((error as NodeJS.ErrnoException).code === 'ENOENT') return undefined; throw error; }
+}
 export async function installClaudeHooks(options: { projectRoot?: string; home?: string; global?: boolean; dryRun?: boolean; bin?: string; toolHints?: boolean } = {}) {
   const path = options.global ? join(options.home ?? homedir(), '.claude', 'settings.json') : join(options.projectRoot ?? process.cwd(), '.claude', 'settings.json');
-  let settings: Settings = {};
-  try { settings = JSON.parse(await readFile(path, 'utf8')) as Settings; } catch (error) { if ((error as NodeJS.ErrnoException).code !== 'ENOENT') throw error; }
+  const before = await readSettingsText(path);
+  const settings = before === undefined ? {} : JSON.parse(before) as Settings;
   const updated: Settings = { ...settings, hooks: { ...settings.hooks } };
   for (const event of EVENTS) {
-    const entries = [...(updated.hooks?.[event] ?? [])];
-    const cleaned = entries.map((entry) => ({ ...entry, hooks: (entry.hooks ?? []).filter((hook) => !isWeftHook(hook)) })).filter((entry) => (entry.hooks ?? []).length);
+    const cleaned = (updated.hooks?.[event] ?? []).flatMap(withoutWeftHooks);
     if (event !== 'PreToolUse' || options.toolHints) cleaned.push(hookEntry(event, options.bin ?? 'cairn context'));
     if (cleaned.length) updated.hooks![event] = cleaned;
     else delete updated.hooks![event];
   }
   const content = `${JSON.stringify(updated, null, 2)}\n`;
-  const before = await readFile(path, 'utf8').catch(() => '');
   const modified = before !== content;
-  if (modified && !options.dryRun) { await mkdir(join(path, '..'), { recursive: true }); const temp = `${path}.${process.pid}.tmp`; await writeFile(temp, content, 'utf8'); await rename(temp, path); }
+  if (modified && !options.dryRun) await writeAtomic(path, content);
   return { path, modified, dryRun: !!options.dryRun };
 }
 
 export async function uninstallClaudeHooks(options: { projectRoot?: string; home?: string; global?: boolean; dryRun?: boolean } = {}) {
   const path = options.global ? join(options.home ?? homedir(), '.claude', 'settings.json') : join(options.projectRoot ?? process.cwd(), '.claude', 'settings.json');
-  let settings: Settings;
-  try { settings = JSON.parse(await readFile(path, 'utf8')) as Settings; }
-  catch (error) { if ((error as NodeJS.ErrnoException).code === 'ENOENT') return { path, modified: false }; throw error; }
+  const before = await readSettingsText(path);
+  if (before === undefined) return { path, modified: false };
+  const settings = JSON.parse(before) as Settings;
   const hooks = { ...settings.hooks };
   let modified = false;
   for (const event of EVENTS) {
     const entries = hooks[event] ?? [];
-    hooks[event] = entries.map((entry) => {
-      const kept = (entry.hooks ?? []).filter((hook) => !isWeftHook(hook));
-      if (kept.length !== (entry.hooks ?? []).length) modified = true;
-      return { ...entry, hooks: kept };
-    }).filter((entry) => (entry.hooks ?? []).length);
-    if (!hooks[event]?.length) delete hooks[event];
+    const cleaned = entries.flatMap(withoutWeftHooks);
+    if (!entries.some((entry, index) => cleaned[index] !== entry)) continue;
+    modified = true;
+    if (cleaned.length) hooks[event] = cleaned;
+    else delete hooks[event];
   }
-  if (modified && !options.dryRun) { const temp = `${path}.${process.pid}.tmp`; await writeFile(temp, `${JSON.stringify({ ...settings, hooks }, null, 2)}\n`, 'utf8'); await rename(temp, path); }
+  const updated: Settings = { ...settings, hooks };
+  if (!Object.keys(hooks).length) delete updated.hooks;
+  if (modified && !options.dryRun) await writeAtomic(path, `${JSON.stringify(updated, null, 2)}\n`);
   return { path, modified };
 }
 
 // The config resolver honours WEFT_STATE_DIR, so hooks and the CLI always share one database.
 export function hookStateDir() { return getUserPaths().state; }
-export function hookSettingsRoot() { return process.cwd(); }

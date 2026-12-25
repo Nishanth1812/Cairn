@@ -1,6 +1,7 @@
 import { existsSync, readdirSync } from 'node:fs';
 import { join } from 'node:path';
 import type Database from 'better-sqlite3';
+import { normalizeCanonicalPath } from '../config/paths.js';
 import { HOOK_BUSY_TIMEOUT_MS, openDatabase } from '../storage/db.js';
 import { migrate } from '../storage/migrator.js';
 import { ensureRepoOnboarded } from './auto.js';
@@ -33,6 +34,9 @@ export function findChildGitRepos(dir: string, depth = 2, budget: ScanBudget = {
 export async function onboardWorkspace(db: Database.Database, dir: string, options: { spawnIndex?: boolean; stateDir?: string; busyTimeoutMs?: number } = {}): Promise<WorkspaceRepo[]> {
   const found: WorkspaceRepo[] = [];
   for (const child of findChildGitRepos(dir).slice(0, MAX_WORKSPACE_REPOS)) {
+    // Already registered repositories are used even when automatic registration is off.
+    const known = db.prepare('SELECT id, root_path AS rootPath, display_name AS name FROM repositories WHERE lower(root_path) = lower(?)').get(await normalizeCanonicalPath(child)) as WorkspaceRepo | undefined;
+    if (known) { found.push(known); continue; }
     // The registered row is found by the id onboarding returns: its root_path is the canonical path, which can differ from `child` (symlinks, 8.3 short names).
     const onboarded = await ensureRepoOnboarded(child, { spawnIndex: options.spawnIndex ?? false, stateDir: options.stateDir, busyTimeoutMs: options.busyTimeoutMs });
     const row = 'id' in onboarded ? db.prepare('SELECT id, root_path AS rootPath, display_name AS name FROM repositories WHERE id = ?').get(onboarded.id) as WorkspaceRepo | undefined : undefined;

@@ -1,10 +1,13 @@
 import type Database from 'better-sqlite3';
 import { posix as path } from 'node:path';
 import type { SearchResult } from './types.js';
-import { classifyReferenceLine, maskCommentsAndStrings, wildcardReexportSpecifier } from '../core/referenceSites.js';
+import { referenceSites, type ReferenceSite } from '../core/referenceSites.js';
+import { CODE_LANGUAGES } from '../indexer/symbols.js';
 import { queryTerms } from './query.js';
 
 export interface ReferenceHit { path: string; line: number; name: string; kind: string; referenceKind: 'call' | 'import' | 're-export' | 'module-level'; groupName: string }
+
+const LANGUAGES = CODE_LANGUAGES.map((language) => `'${language}'`).join(', ');
 
 export function searchChunks(db: Database.Database, repoId: string, query: string, limit = 20): SearchResult[] {
   const terms = queryTerms(query);
@@ -72,85 +75,35 @@ function scanReferences(db: Database.Database, repoId: string, name: string): Re
     .all(name, repoId, state.active_generation) as Array<{ path: string }>;
   if (!targets.length) return [];
   if (db.prepare('SELECT 1 FROM reference_index_generations WHERE generation_id = ?').get(state.active_generation)) return searchIndexedReferences(db, repoId, state.active_generation, name, targets);
-  // shortcut: identifier spelling stands in for compiler symbol identity; same-name declarations can add false positives until language parsers are available.
-  const targetModules = new Set(targets.map(({ path: file }) => stripSourceExtension(file)));
-  const symbols = db.prepare('SELECT f.path, s.name, s.kind, s.start_line AS startLine, s.end_line AS endLine FROM symbols s JOIN files f ON f.id = s.file_id WHERE f.repo_id = ? AND f.generation_id = ? ORDER BY f.path, s.start_line')
-    .all(repoId, state.active_generation) as Array<{ path: string; name: string; kind: string; startLine: number; endLine: number }>;
-  const byFile = new Map<string, typeof symbols>();
-  for (const symbol of symbols) { const rows = byFile.get(symbol.path) ?? []; rows.push(symbol); byFile.set(symbol.path, rows); }
-  const chunks = db.prepare(`
-    WITH candidates AS MATERIALIZED (
-      SELECT DISTINCT f.id
-      FROM chunks c JOIN files f ON f.id = c.file_id
-      WHERE f.repo_id = ? AND f.generation_id = ?
-        AND f.language IN ('typescript', 'javascript', 'python', 'go', 'rust', 'java', 'c', 'cpp', 'csharp')
-        AND (instr(c.safe_text, ?) > 0 OR (instr(c.safe_text, 'export') > 0 AND instr(c.safe_text, '*') > 0))
-    )
-    SELECT f.path, c.start_line AS startLine, c.safe_text AS safeText
-    FROM candidates x JOIN files f ON f.id = x.id JOIN chunks c ON c.file_id = f.id
-    WHERE f.repo_id = ? AND f.generation_id = ?
-      AND f.language IN ('typescript', 'javascript', 'python', 'go', 'rust', 'java', 'c', 'cpp', 'csharp')
-    ORDER BY f.path, c.start_line
-  `).all(repoId, state.active_generation, name, repoId, state.active_generation) as Array<{ path: string; startLine: number; safeText: string }>;
-  const identifier = new RegExp(`(?<![\\p{L}\\p{N}_$])${escapeRegex(name)}(?![\\p{L}\\p{N}_$])`, 'gu');
-  const hits = new Map<string, ReferenceHit>();
-  let currentPath = '';
-  let lastLine = 0;
-  let blockComment = false;
-  let stringDelimiter = '';
-  let templateBraces: number[] = [];
-  let inImport = false;
-  for (const chunk of chunks) {
-    if (chunk.path !== currentPath) { currentPath = chunk.path; lastLine = 0; blockComment = false; stringDelimiter = ''; templateBraces = []; inImport = false; }
-    const lines = chunk.safeText.split('\n');
-    for (let offset = 0; offset < lines.length; offset++) {
-      const lineNumber = chunk.startLine + offset;
-      if (lineNumber <= lastLine) continue; // chunks overlap; only inspect each physical line once.
-      if (lastLine && lineNumber !== lastLine + 1) { blockComment = false; stringDelimiter = ''; templateBraces = []; inImport = false; }
-      lastLine = lineNumber;
-      const sourceLine = lines[offset]!;
-      const code = maskCommentsAndStrings(sourceLine, { blockComment, stringDelimiter, templateBraces }, (state) => {
-        blockComment = state.blockComment;
-        stringDelimiter = state.stringDelimiter;
-        templateBraces = state.templateBraces ?? [];
-      }, /\.py$/i.test(chunk.path));
-      const owner = (byFile.get(chunk.path) ?? []).filter((symbol) => symbol.startLine <= lineNumber && symbol.endLine >= lineNumber)
-        .sort((a, b) => (a.endLine - a.startLine) - (b.endLine - b.startLine))[0];
-      const { referenceKind, nextInImport } = classifyReferenceLine(sourceLine, code, Boolean(owner), inImport);
-      inImport = nextInImport;
-      for (const match of code.matchAll(identifier)) {
-        const before = code.slice(0, match.index);
-        if (owner?.name === name && owner.startLine === lineNumber && /(?:function|class|interface|type|const|let|var)\s+$/.test(before)) continue;
-        const groupName = owner?.name ?? 'module level';
-        const hit = { path: chunk.path, line: lineNumber, name: groupName, kind: owner?.kind ?? 'module', referenceKind, groupName };
-        hits.set(`${hit.path}:${hit.line}:${hit.referenceKind}`, hit);
-      }
-      // `export *` carries no identifier, so connect only explicit relative JS/TS module paths to the target declaration file.
-      const wildcard = wildcardReexportSpecifier(sourceLine);
-      if (wildcard && targetModules.has(resolveModule(chunk.path, wildcard))) {
-        const hit = { path: chunk.path, line: lineNumber, name: 'module level', kind: 'module', referenceKind: 're-export' as const, groupName: 'module level' };
-        hits.set(`${hit.path}:${hit.line}:${hit.referenceKind}`, hit);
-      }
-    }
-  }
-  return [...hits.values()].sort((a, b) => a.path.localeCompare(b.path) || (a.groupName === b.groupName ? a.line - b.line : a.groupName === 'module level' ? -1 : b.groupName === 'module level' ? 1 : a.groupName.localeCompare(b.groupName)));
+  // A generation from an older version has no stored sites until its rebuild finishes: read them from the files that can hold one.
+  const files = db.prepare(`
+    SELECT f.id, f.path, f.language FROM files f
+    WHERE f.repo_id = ? AND f.generation_id = ? AND f.language IN (${LANGUAGES})
+      AND EXISTS (SELECT 1 FROM chunks c WHERE c.file_id = f.id AND (instr(c.safe_text, ?) > 0 OR (instr(c.safe_text, 'export') > 0 AND instr(c.safe_text, '*') > 0)))
+  `).all(repoId, state.active_generation, name) as Array<{ id: number; path: string; language: string }>;
+  const getSymbols = db.prepare('SELECT name, kind, start_line AS startLine, end_line AS endLine FROM symbols WHERE file_id = ? ORDER BY start_line');
+  const getChunks = db.prepare('SELECT start_line AS startLine, safe_text AS safeText FROM chunks WHERE file_id = ? ORDER BY start_line');
+  const sites = files.flatMap((file) => referenceSites(getChunks.all(file.id) as Array<{ startLine: number; safeText: string }>, getSymbols.all(file.id) as Array<{ name: string; kind: string; startLine: number; endLine: number }>, file.language, new Set([name])).map((site) => ({ ...site, path: file.path })));
+  return referenceHits(sites, targets);
 }
-
 
 function searchIndexedReferences(db: Database.Database, repoId: string, generationId: number, name: string, targets: Array<{ path: string }>): ReferenceHit[] {
+  const sites = db.prepare(`SELECT f.path, r.identifier, r.line, r.group_name AS groupName, r.symbol_kind AS symbolKind, r.reference_kind AS referenceKind, r.specifier FROM reference_sites r JOIN files f ON f.id = r.file_id WHERE (r.identifier = ? OR (r.identifier = '' AND r.specifier IS NOT NULL)) AND f.repo_id = ? AND f.generation_id = ? AND f.language IN (${LANGUAGES})`)
+    .all(name, repoId, generationId) as Array<ReferenceSite & { path: string }>;
+  return referenceHits(sites, targets);
+}
+
+/** Named sites, plus each `export * from` whose relative JS/TS module is one of the files that declare the name. */
+function referenceHits(sites: Array<ReferenceSite & { path: string }>, targets: Array<{ path: string }>): ReferenceHit[] {
+  // shortcut: identifier spelling stands in for compiler symbol identity; same-name declarations can add false positives until language parsers are available.
   const targetModules = new Set(targets.map(({ path: file }) => stripSourceExtension(file)));
-  const rows = db.prepare("SELECT f.path, r.line, r.group_name AS name, r.symbol_kind AS kind, r.reference_kind AS referenceKind, r.group_name AS groupName FROM reference_sites r JOIN files f ON f.id = r.file_id WHERE r.identifier = ? AND f.repo_id = ? AND f.generation_id = ? AND f.language IN ('typescript', 'javascript', 'python', 'go', 'rust', 'java', 'c', 'cpp', 'csharp')")
-    .all(name, repoId, generationId) as ReferenceHit[];
-  const wildcards = db.prepare("SELECT f.path, r.line, r.specifier FROM reference_sites r JOIN files f ON f.id = r.file_id WHERE r.identifier = '' AND r.specifier IS NOT NULL AND f.repo_id = ? AND f.generation_id = ? AND f.language IN ('typescript', 'javascript', 'python', 'go', 'rust', 'java', 'c', 'cpp', 'csharp')")
-    .all(repoId, generationId) as Array<{ path: string; line: number; specifier: string }>;
-  for (const wildcard of wildcards) {
-    if (!targetModules.has(resolveModule(wildcard.path, wildcard.specifier))) continue;
-    rows.push({ path: wildcard.path, line: wildcard.line, name: 'module level', kind: 'module', referenceKind: 're-export', groupName: 'module level' });
+  const hits = new Map<string, ReferenceHit>();
+  for (const { path: file, identifier, line, groupName, symbolKind, referenceKind, specifier } of sites) {
+    if (!identifier && !targetModules.has(resolveModule(file, specifier!))) continue;
+    hits.set(`${file}:${line}:${referenceKind}`, { path: file, line, name: groupName, kind: symbolKind, referenceKind, groupName });
   }
-  const hits = new Map(rows.map((hit) => [`${hit.path}:${hit.line}:${hit.referenceKind}`, hit]));
   return [...hits.values()].sort((a, b) => a.path.localeCompare(b.path) || (a.groupName === b.groupName ? a.line - b.line : a.groupName === 'module level' ? -1 : b.groupName === 'module level' ? 1 : a.groupName.localeCompare(b.groupName)));
 }
-function escapeRegex(value: string): string { return value.replace(/[.*+?^${}()|[\]\\]/g, '\\$&'); }
 function stripSourceExtension(value: string): string { return value.replace(/\.(?:[cm]?[jt]sx?)$/i, ''); }
 function resolveModule(file: string, specifier: string): string { return stripSourceExtension(path.normalize(path.join(path.dirname(file), specifier))); }
 

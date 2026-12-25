@@ -1,9 +1,10 @@
 import { createHash } from 'node:crypto';
-import { mkdir, readFile, readdir, rename, stat, writeFile } from 'node:fs/promises';
+import { readFile, readdir, stat } from 'node:fs/promises';
 import { homedir } from 'node:os';
-import { basename, dirname, join, resolve } from 'node:path';
+import { basename, join, resolve } from 'node:path';
 import Database from 'better-sqlite3';
 import { getUserPaths } from '../../config/paths.js';
+import { writeAtomic } from '../../core/atomicWrite.js';
 import { redactSafe } from '../../core/security/redactor.js';
 import { saveCheckpoint } from '../../memory/taskManager.js';
 import { openDatabase } from '../../storage/db.js';
@@ -157,14 +158,6 @@ async function isDirectory(path: string): Promise<boolean> {
   return stat(path).then((item) => item.isDirectory(), () => false);
 }
 
-/** Writes via a temporary file and rename so a reader never sees a half-written file. */
-async function writeAtomic(path: string, content: string): Promise<void> {
-  await mkdir(dirname(path), { recursive: true });
-  const temporary = `${path}.${process.pid}.tmp`;
-  await writeFile(temporary, content, 'utf8');
-  await rename(temporary, path);
-}
-
 /**
  * Picks where DevPulse goals go and writes them when needed. Idempotent: identical content already on disk
  * is reused, so a retry after a crash never produces a second copy.
@@ -258,7 +251,7 @@ export async function migrateDevPulse(options: { sourcePath?: string; dryRun?: b
       }
 
       for (const note of notes) {
-        const title = basename(note.file, '.md');
+        const title = note.file.replace(/\.md$/i, '');
         const stem = title.toLowerCase();
         // Display names are unique, so an exact match wins. The DevPulse name is only a fallback, which keeps
         // a rerun (where registered repos only know their display names) consistent with the first run.
