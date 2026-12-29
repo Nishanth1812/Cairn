@@ -1,4 +1,10 @@
+<p align="center">
+  <img src="docs/brand/banner.png" width="100%" alt="Cairn: ask where it is, get the lines, not the files.">
+</p>
+
 # Cairn
+
+[Website](https://nishanth1812.github.io/Cairn/) &middot; [Brand guide](docs/brand/README.md)
 
 Cairn is a toolbox for working with AI coding agents. Its first tool, **Cairn Context**, is a local code index
 that answers "where is X handled?" in a few hundred tokens, so the agent stops grepping and reading whole files.

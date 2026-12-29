@@ -1,0 +1,30 @@
+<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 64 64" role="img" aria-label="Cairn mark">
+  <style>
+    .s4{fill:#171f21}
+    .s3{fill:#334246}
+    .s2{fill:#5a6b6f}
+    .s1{fill:#8c9a9b}
+    .blaze{fill:#b65a1e}
+    .rule{stroke:#171f21;stroke-opacity:.28}
+    @media(prefers-color-scheme:dark){
+      .s4{fill:#d9d3c5}
+      .s3{fill:#a8b2b1}
+      .s2{fill:#7d8b8c}
+      .s1{fill:#566467}
+      .blaze{fill:#de8244}
+      .rule{stroke:#eae5d9;stroke-opacity:.28}
+    }
+  </style>
+  <!-- Faceted base flagstone -->
+  <polygon class="s4" points="6,55 12,45 53,46 59,54 54,58 10,58"/>
+  <!-- Second balanced slab -->
+  <polygon class="s3" points="13,43 17,33 47,34 52,42 48,44 16,44"/>
+  <!-- Third narrow stone -->
+  <polygon class="s2" points="20,31 24,22 42,23 45,30 41,32 22,32"/>
+  <!-- Capstone with trail-blaze notch -->
+  <polygon class="s1" points="25,20 29,11 38,11 41,19 37,21 27,21"/>
+  <!-- Painted alpine trail blaze -->
+  <polygon class="blaze" points="29,13.5 36.5,13.5 37.5,17.5 28.2,17.5"/>
+  <!-- Datum baseline -->
+  <line class="rule" x1="4" y1="60.5" x2="60" y2="60.5" stroke-width="1.25"/>
+</svg>
