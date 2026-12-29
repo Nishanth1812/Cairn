@@ -17,13 +17,6 @@ test('every local file the page and README point to exists', () => {
   assert.ok(exists('docs/brand/social-preview.png'));
 });
 
-test('each ranked chunk button maps to a code panel', () => {
-  const buttons = [...html.matchAll(/data-panel="(r\d+)"/g)].map((m) => m[1]);
-  const panels = [...html.matchAll(/<figure class="panel(?:\s+on)?" id="(r\d+)"/g)].map((m) => m[1]);
-  assert.ok(buttons.length === 4);
-  assert.deepEqual(buttons, panels);
-});
-
-test('results stay readable without scripts', () => {
-  assert.match(html, /\.js \.panel:not\(\.on\)\s*\{\s*display:\s*none;?\s*\}/);
+test('page renders without JavaScript', () => {
+  assert.doesNotMatch(html, /<script[\s>]/i);
 });

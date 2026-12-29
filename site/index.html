@@ -3,937 +3,216 @@
 <head>
 <meta charset="utf-8">
 <meta name="viewport" content="width=device-width,initial-scale=1">
-<title>Cairn — Local code index for coding agents</title>
-<meta name="description" content="Ask where something is handled in your codebase and get ranked, line-ranged snippets packed to a token budget. Local SQLite FTS5, zero network calls.">
-<meta property="og:title" content="Cairn — Ask where it is. Get the lines, not the files.">
-<meta property="og:description" content="Local SQLite code index and ranked snippet lookup for AI coding agents. Zero network calls.">
+<title>Cairn</title>
+<meta name="description" content="A local SQLite code index for AI coding agents. Ask where something is handled and get ranked, line-ranged snippets.">
+<meta property="og:title" content="Cairn">
+<meta property="og:description" content="A local SQLite code index for AI coding agents.">
 <meta property="og:image" content="https://nishanth1812.github.io/Cairn/social-preview.png">
 <meta name="twitter:card" content="summary_large_image">
 <link rel="icon" href="mark.svg" type="image/svg+xml">
 <link rel="preconnect" href="https://fonts.googleapis.com">
 <link rel="preconnect" href="https://fonts.gstatic.com" crossorigin>
-<link rel="stylesheet" href="https://fonts.googleapis.com/css2?family=IBM+Plex+Mono:wght@400;500;600&family=IBM+Plex+Sans:wght@400;500;600&family=Newsreader:ital,opsz,wght@0,6..72,500;0,6..72,600;1,6..72,400&display=swap">
+<link rel="stylesheet" href="https://fonts.googleapis.com/css2?family=IBM+Plex+Mono:wght@400;500&family=Newsreader:ital,opsz,wght@0,6..72,400;0,6..72,500;1,6..72,400&display=swap">
 <style>
 :root {
   color-scheme: light dark;
-  --bg: #f3efe6;
-  --plate: #faf8f3;
-  --plate-alt: #ece6d9;
-  --ink: #171f21;
-  --slate: #4e5c5e;
-  --rule: #d8d1c2;
-  --rule-strong: #b9b09c;
-  --ochre: #b65a1e;
-  --ochre-soft: #f5e6da;
-  --pine: #2d5240;
-  --code-bg: #171f21;
-  --code-ink: #e8e3d8;
-  --code-dim: #8a9799;
+  --bg: #f7f5ef;
+  --ink: #1a1f1d;
+  --muted: #586360;
+  --rule: #ddd8cc;
+  --code-bg: #efece3;
+  --accent: #b65a1e;
   --serif: "Newsreader", Georgia, "Times New Roman", serif;
-  --sans: "IBM Plex Sans", system-ui, -apple-system, sans-serif;
+  --sans: system-ui, -apple-system, "Segoe UI", sans-serif;
   --mono: "IBM Plex Mono", ui-monospace, SFMono-Regular, Consolas, monospace;
 }
 @media (prefers-color-scheme: dark) {
   :root {
-    --bg: #121718;
-    --plate: #192022;
-    --plate-alt: #212a2d;
-    --ink: #eae5d9;
-    --slate: #9caab0;
-    --rule: #2d373a;
-    --rule-strong: #465458;
-    --ochre: #de8244;
-    --ochre-soft: #2e2017;
-    --pine: #76b897;
-    --code-bg: #0e1314;
-    --code-ink: #eae5d9;
-    --code-dim: #738286;
+    --bg: #151817;
+    --ink: #e8e4da;
+    --muted: #98a29f;
+    --rule: #2b312f;
+    --code-bg: #1d2120;
+    --accent: #df8346;
   }
 }
-
 * { box-sizing: border-box; }
-html { scroll-behavior: smooth; }
 body {
   margin: 0;
   background: var(--bg);
   color: var(--ink);
-  font: 16px/1.65 var(--sans);
+  font: 17px/1.68 var(--sans);
   -webkit-font-smoothing: antialiased;
-  overflow-x: clip;
 }
-a { color: inherit; text-underline-offset: .22em; text-decoration-color: var(--rule-strong); }
-a:hover { text-decoration-color: var(--ochre); }
-:focus-visible { outline: 2px solid var(--ochre); outline-offset: 3px; }
+main, header, footer {
+  max-width: 44rem;
+  margin: 0 auto;
+  padding-inline: 1.5rem;
+}
+a { color: inherit; text-underline-offset: .2em; text-decoration-color: var(--muted); }
+a:hover { text-decoration-color: var(--accent); }
+:focus-visible { outline: 2px solid var(--accent); outline-offset: 3px; }
 code, pre { font-family: var(--mono); }
+code { font-size: .86em; }
+p code, li code { background: var(--code-bg); padding: .1em .32em; border-radius: 3px; }
 
-.wrap { max-width: 72rem; margin: 0 auto; padding: 0 1.5rem; }
-
-/* Top archival masthead bar */
-.topbar {
-  border-bottom: 1px solid var(--rule);
-  background: var(--bg);
-}
-.topbar-inner {
+header {
   display: flex;
-  align-items: center;
+  align-items: baseline;
   justify-content: space-between;
-  gap: 1rem;
-  min-height: 4.25rem;
+  flex-wrap: wrap;
+  gap: .75rem 1.5rem;
+  padding-top: 2.25rem;
+  padding-bottom: 1.25rem;
+  border-bottom: 1px solid var(--rule);
 }
 .brand {
   display: inline-flex;
   align-items: center;
-  gap: .65rem;
-  text-decoration: none;
-}
-.brand-word {
-  font: 600 1.5rem/1 var(--serif);
-  letter-spacing: -.02em;
-}
-.brand-meta {
-  font: 500 .72rem/1 var(--mono);
-  color: var(--slate);
-  letter-spacing: .04em;
-  text-transform: uppercase;
-  padding-left: .65rem;
-  border-left: 1px solid var(--rule-strong);
-}
-.nav {
-  display: flex;
-  align-items: center;
-  gap: 1.5rem;
-  font-size: .9rem;
-}
-.nav a { text-decoration: none; color: var(--slate); }
-.nav a:hover { color: var(--ink); }
-.nav .nav-source {
-  color: var(--ink);
-  font-weight: 500;
-  padding: .35rem .75rem;
-  border: 1px solid var(--rule-strong);
-  border-radius: 3px;
-}
-.nav .nav-source:hover { border-color: var(--ink); }
-
-/* Hero masthead with subtle topographic contour backdrop */
-.hero {
-  position: relative;
-  overflow: hidden;
-  border-bottom: 1px solid var(--rule);
-  padding: 3.5rem 0 3.25rem;
-}
-.topo-bg {
-  position: absolute;
-  inset: 0;
-  width: 100%;
-  height: 100%;
-  pointer-events: none;
-  opacity: .55;
-}
-.hero-grid {
-  position: relative;
-  display: grid;
-  grid-template-columns: minmax(0, 1.45fr) minmax(16rem, .75fr);
-  gap: 3rem;
-  align-items: end;
-}
-.hero-grid > *, .section-head > *, .wb-body > *, .ab-grid > *, .two-col > * { min-width: 0; }
-.eyebrow {
-  display: inline-flex;
-  align-items: center;
   gap: .55rem;
-  margin: 0 0 1rem;
-  font: 500 .75rem/1 var(--mono);
-  letter-spacing: .09em;
-  text-transform: uppercase;
-  color: var(--ochre);
+  text-decoration: none;
+  font: 500 1.45rem/1 var(--serif);
+  letter-spacing: -.015em;
 }
-.eyebrow::before {
-  content: "";
-  width: 1.5rem;
-  height: 1.5px;
-  background: var(--ochre);
-}
+nav { display: flex; gap: 1.15rem; font-size: .92rem; color: var(--muted); }
+nav a { text-decoration: none; }
+nav a:hover { color: var(--ink); text-decoration: underline; }
+
+main { padding-top: 2.5rem; padding-bottom: 3.5rem; }
 h1 {
-  margin: 0 0 1.25rem;
-  font: 500 clamp(2.4rem, 5.4vw, 4.1rem)/1.04 var(--serif);
-  letter-spacing: -.03em;
-  max-width: 15ch;
-}
-h1 em { font-style: italic; color: var(--ochre); }
-.lead {
-  margin: 0 0 1.75rem;
-  max-width: 54ch;
-  font-size: 1.08rem;
-  color: var(--slate);
-}
-.hero-cmd {
-  display: inline-flex;
-  align-items: center;
-  gap: .85rem;
-  max-width: 100%;
-  padding: .72rem 1rem;
-  background: var(--code-bg);
-  color: var(--code-ink);
-  border-radius: 3px;
-  font: .86rem/1.4 var(--mono);
-  overflow-x: auto;
-}
-.hero-cmd .prompt { color: var(--ochre); user-select: none; }
-
-/* Cartographic legend / technical specification table */
-.spec-ledger {
-  margin: 0;
-  padding: 1.15rem 1.25rem;
-  background: var(--plate);
-  border: 1px solid var(--rule);
-  border-top: 2.5px solid var(--ink);
-  font-size: .86rem;
-}
-.spec-ledger-title {
-  margin: 0 0 .75rem;
-  font: 600 .72rem/1 var(--mono);
-  letter-spacing: .08em;
-  text-transform: uppercase;
-  color: var(--slate);
-}
-.spec-row {
-  display: flex;
-  justify-content: space-between;
-  gap: 1rem;
-  padding: .48rem 0;
-  border-top: 1px solid var(--rule);
-}
-.spec-row dt { color: var(--slate); }
-.spec-row dd {
-  margin: 0;
-  font-family: var(--mono);
-  font-weight: 500;
-  text-align: right;
-  font-variant-numeric: tabular-nums;
-}
-.spec-row dd.ok { color: var(--pine); }
-
-/* Main sections */
-section {
-  padding: 4rem 0;
-  border-bottom: 1px solid var(--rule);
-}
-section:last-of-type { border-bottom: 0; }
-.section-head {
-  display: grid;
-  grid-template-columns: 7.5rem minmax(0, 1fr);
-  gap: 1.5rem;
-  align-items: baseline;
-  margin-bottom: 2rem;
-}
-.section-num {
-  font: 500 .76rem/1 var(--mono);
-  letter-spacing: .08em;
-  text-transform: uppercase;
-  color: var(--slate);
+  margin: 0 0 1.1rem;
+  font: 500 clamp(2rem, 4.5vw, 2.75rem)/1.12 var(--serif);
+  letter-spacing: -.025em;
 }
 h2 {
-  margin: 0 0 .5rem;
-  font: 500 clamp(1.6rem, 3vw, 2.25rem)/1.12 var(--serif);
-  letter-spacing: -.02em;
+  margin: 3rem 0 .75rem;
+  font: 500 1.45rem/1.2 var(--serif);
+  letter-spacing: -.015em;
 }
-.section-intro {
-  margin: 0;
-  max-width: 60ch;
-  color: var(--slate);
-}
+p { margin: 0 0 1.1rem; }
+.lede { font-size: 1.08rem; color: var(--ink); }
+.quiet { color: var(--muted); font-size: .94rem; }
 
-/* Specimen Workbench */
-.workbench {
-  border: 1px solid var(--rule-strong);
-  background: var(--plate);
-}
-.wb-bar {
-  display: flex;
-  flex-wrap: wrap;
-  align-items: center;
-  justify-content: space-between;
-  gap: .75rem 1.5rem;
-  padding: .85rem 1.2rem;
-  background: var(--plate-alt);
-  border-bottom: 1px solid var(--rule);
-  font: .82rem/1.4 var(--mono);
-}
-.wb-query { color: var(--ink); font-weight: 500; min-width: 0; overflow-wrap: anywhere; }
-.wb-query .prompt { color: var(--ochre); margin-right: .45rem; }
-.wb-budget {
-  display: inline-flex;
-  align-items: center;
-  gap: .65rem;
-  color: var(--slate);
-  font-size: .76rem;
-  font-variant-numeric: tabular-nums;
-}
-.budget-meter {
-  width: 6.5rem;
-  height: 7px;
-  background: var(--rule);
-  overflow: hidden;
-  border-radius: 1px;
-}
-.budget-fill {
-  display: block;
-  width: 93.5%;
-  height: 100%;
-  background: var(--ochre);
-}
-
-.wb-body {
-  display: grid;
-  grid-template-columns: minmax(17rem, 23rem) minmax(0, 1fr);
-}
-.stone-rail {
-  border-right: 1px solid var(--rule);
-  display: flex;
-  flex-direction: column;
-}
-.stone-btn {
-  width: 100%;
-  text-align: left;
-  background: transparent;
-  color: inherit;
-  border: 0;
-  border-bottom: 1px solid var(--rule);
-  border-left: 3px solid transparent;
-  padding: .95rem 1.1rem;
-  cursor: pointer;
-  display: grid;
-  grid-template-columns: 1.85rem minmax(0, 1fr) auto;
-  gap: .25rem .75rem;
-  align-items: baseline;
-  transition: background-color 120ms ease;
-}
-.stone-btn:last-child { border-bottom: 0; }
-.stone-btn:hover { background: var(--plate-alt); }
-.stone-btn[aria-pressed="true"] {
-  background: var(--ochre-soft);
-  border-left-color: var(--ochre);
-}
-.stone-rank {
-  font: 600 .76rem/1 var(--mono);
-  color: var(--slate);
-  font-variant-numeric: tabular-nums;
-}
-.stone-btn[aria-pressed="true"] .stone-rank { color: var(--ochre); }
-.stone-sym {
-  font: 600 .94rem/1.25 var(--mono);
-  overflow-wrap: anywhere;
-}
-.stone-tok {
-  font: 500 .74rem/1 var(--mono);
-  color: var(--slate);
-  font-variant-numeric: tabular-nums;
-}
-.stone-path {
-  grid-column: 2 / 4;
-  font: .76rem/1.35 var(--mono);
-  color: var(--slate);
-  overflow-wrap: anywhere;
-}
-.stone-bar-wrap {
-  grid-column: 2 / 4;
-  display: flex;
-  align-items: center;
-  gap: .5rem;
-  margin-top: .25rem;
-}
-.stone-bar {
-  height: 3px;
-  background: var(--rule-strong);
-  flex: 1;
-  position: relative;
-}
-.stone-bar > i {
-  display: block;
-  height: 100%;
-  background: var(--ink);
-}
-.stone-btn[aria-pressed="true"] .stone-bar > i { background: var(--ochre); }
-.stone-score {
-  font: .7rem/1 var(--mono);
-  color: var(--slate);
-  font-variant-numeric: tabular-nums;
-}
-
-.code-stage {
-  min-width: 0;
-  display: flex;
-  flex-direction: column;
+pre {
+  margin: 1.5rem 0;
+  padding: 1.05rem 1.2rem;
   background: var(--code-bg);
-  color: var(--code-ink);
-}
-.panel { margin: 0; display: flex; flex-direction: column; height: 100%; }
-.js .panel:not(.on) { display: none; }
-.panel + .panel { border-top: 1px solid #2b3639; }
-.panel figcaption {
-  display: flex;
-  flex-wrap: wrap;
-  justify-content: space-between;
-  gap: .5rem 1rem;
-  padding: .75rem 1.15rem;
-  border-bottom: 1px solid #2b3639;
-  font: .78rem/1.4 var(--mono);
-  color: var(--code-dim);
-}
-.panel figcaption strong { color: var(--code-ink); font-weight: 500; }
-.code-lines {
-  margin: 0;
-  padding: 1.05rem 0;
+  border-left: 2.5px solid var(--rule);
   overflow-x: auto;
-  font: .81rem/1.68 var(--mono);
-  font-variant-ligatures: none;
-  flex: 1;
+  font-size: .8rem;
+  line-height: 1.62;
 }
-.code-lines .ln {
-  display: grid;
-  grid-template-columns: 3.4rem minmax(0, 1fr);
-  padding: 0 1.15rem 0 0;
-}
-.code-lines .n {
-  text-align: right;
-  padding-right: 1rem;
-  color: var(--code-dim);
-  user-select: none;
+pre.output { border-left-color: var(--accent); }
+.dim { color: var(--muted); }
+.path { color: var(--accent); font-weight: 500; }
+
+.table-wrap { overflow-x: auto; margin: 1.25rem 0; }
+table {
+  width: 100%;
+  border-collapse: collapse;
+  font-size: .92rem;
   font-variant-numeric: tabular-nums;
 }
-.code-lines .c { white-space: pre; }
-.wb-foot {
-  padding: .75rem 1.2rem;
+th, td {
+  text-align: left;
+  padding: .55rem .9rem .55rem 0;
+  border-bottom: 1px solid var(--rule);
+}
+th { font-weight: 600; color: var(--muted); font-size: .84rem; border-bottom-color: var(--ink); }
+td.n { font-family: var(--mono); font-size: .84rem; white-space: nowrap; }
+
+ul { margin: 0 0 1.25rem; padding-left: 1.25rem; }
+li { margin-bottom: .45rem; }
+
+footer {
+  padding-top: 1.25rem;
+  padding-bottom: 3rem;
   border-top: 1px solid var(--rule);
-  font-size: .84rem;
-  color: var(--slate);
+  font-size: .88rem;
+  color: var(--muted);
   display: flex;
   flex-wrap: wrap;
   justify-content: space-between;
   gap: .5rem 1.5rem;
 }
-
-/* 3-step architectural ledger (no boxes, pure typographic grid) */
-.steps {
-  display: grid;
-  grid-template-columns: repeat(3, minmax(0, 1fr));
-  gap: 0;
-  border-top: 1px solid var(--rule-strong);
-  border-bottom: 1px solid var(--rule);
-}
-.step {
-  padding: 1.75rem 1.5rem 1.75rem 0;
-  border-right: 1px solid var(--rule);
-}
-.step + .step { padding-left: 1.5rem; }
-.step:last-child { border-right: 0; padding-right: 0; }
-.step-kicker {
-  font: 600 .74rem/1 var(--mono);
-  color: var(--ochre);
-  letter-spacing: .07em;
-  text-transform: uppercase;
-  margin-bottom: .7rem;
-}
-.step h3 {
-  margin: 0 0 .55rem;
-  font: 600 1.08rem/1.25 var(--sans);
-}
-.step p { margin: 0; font-size: .94rem; color: var(--slate); }
-
-/* Empirical A/B Monograph */
-.ab-grid {
-  display: grid;
-  grid-template-columns: minmax(0, 1.15fr) minmax(0, 1fr);
-  gap: 2.5rem;
-  align-items: start;
-}
-.ab-table-wrap { overflow-x: auto; }
-table.ledger {
-  width: 100%;
-  border-collapse: collapse;
-  font-size: .9rem;
-  font-variant-numeric: tabular-nums;
-}
-table.ledger th, table.ledger td {
-  text-align: left;
-  padding: .68rem .85rem .68rem 0;
-  border-bottom: 1px solid var(--rule);
-}
-table.ledger th {
-  font: 600 .72rem/1.3 var(--mono);
-  letter-spacing: .06em;
-  text-transform: uppercase;
-  color: var(--slate);
-  border-bottom: 1.5px solid var(--ink);
-}
-table.ledger td.num { font-family: var(--mono); font-size: .84rem; }
-table.ledger td.pos { color: var(--ochre); font-weight: 500; }
-
-.forest-card {
-  padding: 1.2rem 1.25rem 1rem;
-  background: var(--plate);
-  border: 1px solid var(--rule);
-}
-.forest-title {
-  margin: 0 0 .2rem;
-  font: 600 .75rem/1.3 var(--mono);
-  letter-spacing: .06em;
-  text-transform: uppercase;
-  color: var(--slate);
-}
-.forest-sub {
-  margin: 0 0 .85rem;
-  font-size: .84rem;
-  color: var(--slate);
-}
-.forest-svg { display: block; width: 100%; height: auto; }
-
-/* Boundary & Install split */
-.two-col {
-  display: grid;
-  grid-template-columns: minmax(0, 1fr) minmax(0, 1.15fr);
-  gap: 3rem;
-  align-items: start;
-}
-.boundary-list {
-  list-style: none;
-  margin: 1.25rem 0 0;
-  padding: 0;
-  border-top: 1px solid var(--rule);
-}
-.boundary-list li {
-  display: grid;
-  grid-template-columns: 7.5rem minmax(0, 1fr);
-  gap: 1rem;
-  padding: .65rem 0;
-  border-bottom: 1px solid var(--rule);
-  font-size: .92rem;
-}
-.boundary-list strong {
-  font: 600 .76rem/1.5 var(--mono);
-  text-transform: uppercase;
-  letter-spacing: .05em;
-  color: var(--slate);
-}
-.install-box {
-  background: var(--code-bg);
-  color: var(--code-ink);
-  border-radius: 3px;
-  overflow: hidden;
-}
-.install-head {
-  display: flex;
-  align-items: center;
-  justify-content: space-between;
-  padding: .6rem 1rem;
-  border-bottom: 1px solid #2b3639;
-  font: .75rem/1 var(--mono);
-  color: var(--code-dim);
-}
-.copy-btn {
-  background: transparent;
-  color: var(--code-ink);
-  border: 1px solid #3c4b4f;
-  border-radius: 2px;
-  padding: .28rem .6rem;
-  font: 500 .72rem/1 var(--mono);
-  cursor: pointer;
-}
-.copy-btn:hover { border-color: var(--ochre); color: var(--ochre); }
-.install-box pre {
-  margin: 0;
-  padding: 1.05rem 1.15rem;
-  overflow-x: auto;
-  font: .82rem/1.7 var(--mono);
-}
-.install-box .cm { color: var(--code-dim); }
-.install-note { margin: .85rem 0 0; font-size: .86rem; color: var(--slate); }
-
-/* Footer colophon */
-footer {
-  border-top: 1px solid var(--rule-strong);
-  padding: 2rem 0 3.25rem;
-  font-size: .88rem;
-  color: var(--slate);
-}
-.footer-inner {
-  display: flex;
-  flex-wrap: wrap;
-  justify-content: space-between;
-  align-items: center;
-  gap: 1rem 2rem;
-}
-.footer-links {
-  display: flex;
-  flex-wrap: wrap;
-  gap: .5rem 1.25rem;
-}
-
-@media (max-width: 56rem) {
-  .hero-grid, .wb-body, .ab-grid, .two-col { grid-template-columns: minmax(0, 1fr); }
-  .stone-rail { border-right: 0; border-bottom: 1px solid var(--rule); }
-  .section-head { grid-template-columns: minmax(0, 1fr); gap: .4rem; }
-  .steps { grid-template-columns: minmax(0, 1fr); }
-  .step, .step + .step { padding: 1.25rem 0; border-right: 0; border-bottom: 1px solid var(--rule); }
-  .step:last-child { border-bottom: 0; }
-}
-@media (max-width: 34rem) {
-  .brand-meta { display: none; }
-  .nav { gap: .75rem; font-size: .82rem; }
-  .nav a:not(.nav-source) { display: none; }
-  .boundary-list li { grid-template-columns: minmax(0, 1fr); gap: .2rem; }
-}
-@media (prefers-reduced-motion: reduce) {
-  html { scroll-behavior: auto; }
-}
 </style>
 </head>
 <body>
-<header class="topbar">
-  <div class="wrap topbar-inner">
-    <a class="brand" href="./">
-      <img src="mark.svg" alt="" width="34" height="34">
-      <span class="brand-word">cairn</span>
-      <span class="brand-meta">Local code index</span>
-    </a>
-    <nav class="nav" aria-label="Primary">
-      <a href="#specimen">Lookup</a>
-      <a href="#benchmarks">A/B Data</a>
-      <a href="#install">Install</a>
-      <a class="nav-source" href="https://github.com/Nishanth1812/Cairn">GitHub</a>
-    </nav>
-  </div>
+<header>
+  <a class="brand" href="./"><img src="mark.svg" alt="" width="28" height="28">cairn</a>
+  <nav aria-label="Links">
+    <a href="https://github.com/Nishanth1812/Cairn">GitHub</a>
+    <a href="https://github.com/Nishanth1812/Cairn/releases">Releases</a>
+    <a href="https://github.com/Nishanth1812/Cairn/blob/main/docs/context/ab-results.md">A/B results</a>
+    <a href="https://github.com/Nishanth1812/Cairn/blob/main/CHANGELOG.md">Changelog</a>
+  </nav>
 </header>
 
-<div class="hero">
-  <svg class="topo-bg" viewBox="0 0 1440 460" preserveAspectRatio="xMidYMid slice" aria-hidden="true">
-    <g fill="none" stroke="currentColor" stroke-width="1" opacity=".16">
-      <path d="M-40 390 C 180 340, 320 420, 560 365 C 820 305, 1020 210, 1480 260"/>
-      <path d="M-40 330 C 210 285, 390 365, 650 295 C 910 225, 1100 135, 1480 185"/>
-      <path d="M-40 265 C 240 220, 440 295, 720 225 C 980 160, 1180 70, 1480 120"/>
-      <path d="M180 465 C 420 390, 620 420, 880 345 C 1110 280, 1260 220, 1480 235"/>
-      <path d="M620 -20 C 780 95, 980 65, 1160 115 C 1290 150, 1380 115, 1480 80"/>
-    </g>
-  </svg>
-  <div class="wrap hero-grid">
-    <div>
-      <p class="eyebrow">Field Tool &middot; v0.3.1</p>
-      <h1>Ask where it is. Get the <em>lines</em>, not the files.</h1>
-      <p class="lead">Cairn maintains a local SQLite index of your repository for AI coding agents. One query returns ranked, line-ranged snippets packed to a token budget — so the agent stops grepping and reading whole files.</p>
-      <div class="hero-cmd"><span class="prompt">$</span><code>cairn context "where are secrets redacted"</code></div>
-    </div>
-    <aside class="spec-ledger" aria-label="Technical specification">
-      <p class="spec-ledger-title">Index Specification</p>
-      <dl style="margin:0">
-        <div class="spec-row"><dt>Storage</dt><dd>Local SQLite FTS5</dd></div>
-        <div class="spec-row"><dt>Network calls</dt><dd class="ok">0 (offline)</dd></div>
-        <div class="spec-row"><dt>Symbol extractors</dt><dd>16 languages</dd></div>
-        <div class="spec-row"><dt>Harnesses</dt><dd>Claude, Codex, OpenCode</dd></div>
-        <div class="spec-row"><dt>Runtime</dt><dd>Node 24+ &middot; GPL-3.0</dd></div>
-      </dl>
-    </aside>
-  </div>
-</div>
-
 <main>
-  <section id="specimen">
-    <div class="wrap">
-      <div class="section-head">
-        <span class="section-num">01 / Specimen</span>
-        <div>
-          <h2>A real lookup on Cairn's own repository</h2>
-          <p class="section-intro">Unedited JSON output from version 0.3.1 queried against itself with a 1,000-token budget. Four chunks fit; 94 weaker matches were omitted. Select any ranked chunk to inspect its exact lines.</p>
-        </div>
-      </div>
+  <h1>Local code search for coding agents.</h1>
+  <p class="lede">Cairn keeps a SQLite FTS5 index of your git repository on disk. Instead of grepping across directories and reading whole files into context, an agent asks a question and gets ranked, line-ranged snippets packed to a token budget.</p>
 
-      <div class="workbench">
-        <div class="wb-bar">
-          <div class="wb-query"><span class="prompt">$</span>cairn context "where are secrets redacted" --json</div>
-          <div class="wb-budget" title="935 of 1000 tokens used">
-            <span>935 / 1,000 tok</span>
-            <span class="budget-meter" aria-hidden="true"><span class="budget-fill"></span></span>
-            <span>94 omitted</span>
-          </div>
-        </div>
+  <pre class="output" tabindex="0"><code><span class="dim">$ cairn context "where are secrets redacted"</span>
 
-        <div class="wb-body">
-          <div class="stone-rail" role="group" aria-label="Ranked search chunks">
-            <button type="button" class="stone-btn" data-panel="r1" aria-controls="r1" aria-pressed="true">
-              <span class="stone-rank">01</span>
-              <span class="stone-sym">redactSecrets</span>
-              <span class="stone-tok">172 tok</span>
-              <span class="stone-path">src/cairn/core/security/secretScanner.ts:131–141</span>
-              <span class="stone-bar-wrap"><span class="stone-bar"><i style="width:93%"></i></span><span class="stone-score">0.93</span></span>
-            </button>
-            <button type="button" class="stone-btn" data-panel="r2" aria-controls="r2" aria-pressed="false">
-              <span class="stone-rank">02</span>
-              <span class="stone-sym">CREDENTIAL_NAME</span>
-              <span class="stone-tok">97 tok</span>
-              <span class="stone-path">src/cairn/core/security/secretScanner.ts:16–17</span>
-              <span class="stone-bar-wrap"><span class="stone-bar"><i style="width:67%"></i></span><span class="stone-score">0.67</span></span>
-            </button>
-            <button type="button" class="stone-btn" data-panel="r3" aria-controls="r3" aria-pressed="false">
-              <span class="stone-rank">03</span>
-              <span class="stone-sym">redactSafe</span>
-              <span class="stone-tok">59 tok</span>
-              <span class="stone-path">src/cairn/core/security/redactor.ts:14–17</span>
-              <span class="stone-bar-wrap"><span class="stone-bar"><i style="width:54%"></i></span><span class="stone-score">0.54</span></span>
-            </button>
-            <button type="button" class="stone-btn" data-panel="r4" aria-controls="r4" aria-pressed="false">
-              <span class="stone-rank">04</span>
-              <span class="stone-sym">credentialAssignments</span>
-              <span class="stone-tok">607 tok</span>
-              <span class="stone-path">tests/cairn/security-secrets.test.mjs:92–113</span>
-              <span class="stone-bar-wrap"><span class="stone-bar"><i style="width:48%"></i></span><span class="stone-score">0.48</span></span>
-            </button>
-          </div>
+<span class="path">src/cairn/core/security/secretScanner.ts:131</span>
+export function redactSecrets(text: string): string {
+  const findings = scanText(text);
+  let redacted = '';
+  let cursor = 0;
+  for (const finding of findings) {
+    redacted += text.slice(cursor, finding.start) + `[REDACTED_SECRET:${finding.type}]`;
+    cursor = finding.end;
+  }
+  return redacted + text.slice(cursor);
+}
 
-          <div class="code-stage">
-            <figure class="panel on" id="r1">
-              <figcaption>
-                <strong>src/cairn/core/security/secretScanner.ts</strong>
-                <span>L131–141 &middot; score 0.930 &middot; 2 refs &middot; lexical</span>
-              </figcaption>
-              <pre class="code-lines" tabindex="0"><code><span class="ln"><span class="n">131</span><span class="c">export function redactSecrets(text: string): string {</span></span><span class="ln"><span class="n">132</span><span class="c">  const findings = scanText(text);</span></span><span class="ln"><span class="n">133</span><span class="c">  let redacted = '';</span></span><span class="ln"><span class="n">134</span><span class="c">  let cursor = 0;</span></span><span class="ln"><span class="n">135</span><span class="c">  for (const finding of findings) {</span></span><span class="ln"><span class="n">136</span><span class="c">    redacted += text.slice(cursor, finding.start) + `[REDACTED_SECRET:${finding.type}]${'\n'.repeat(text.slice(finding.start, finding.end).split('\n').length - 1)}`;</span></span><span class="ln"><span class="n">137</span><span class="c">    cursor = finding.end;</span></span><span class="ln"><span class="n">138</span><span class="c">  }</span></span><span class="ln"><span class="n">139</span><span class="c">  return redacted + text.slice(cursor);</span></span><span class="ln"><span class="n">140</span><span class="c">}</span></span></code></pre>
-            </figure>
+<span class="path">src/cairn/core/security/redactor.ts:14</span>
+export function redactSafe(text: string): string {
+  return new PIIVault().mask(redactSecrets(text));
+}
+<span class="dim">Warning: 12 more results omitted (raise --limit or --budget)</span></code></pre>
 
-            <figure class="panel" id="r2">
-              <figcaption>
-                <strong>src/cairn/core/security/secretScanner.ts</strong>
-                <span>L16–17 &middot; score 0.666 &middot; 1 ref &middot; lexical</span>
-              </figcaption>
-              <pre class="code-lines" tabindex="0"><code><span class="ln"><span class="n">16</span><span class="c">const CREDENTIAL_NAME = '(?&lt;!REDACTED_)(?:api[_-]?key|secret|token|password|passwd|passphrase|'</span></span><span class="ln"><span class="n">17</span><span class="c">  + '(?&lt;![A-Za-z])(?:pass|pwd)|(?:private|encryption|signing|master)[_-]?key|access[_-]key)(?:[_-]?(?:key|value|base))*';</span></span></code></pre>
-            </figure>
+  <p class="quiet">Actual output from Cairn 0.3.1 run on its own repository. The same index backs literal search (<code>--exact</code>), regex search (<code>--regex</code>), definition lookup (<code>--kind</code>), and caller graphs (<code>--refs</code>) across 16 languages.</p>
 
-            <figure class="panel" id="r3">
-              <figcaption>
-                <strong>src/cairn/core/security/redactor.ts</strong>
-                <span>L14–17 &middot; score 0.535 &middot; 14 refs &middot; lexical</span>
-              </figcaption>
-              <pre class="code-lines" tabindex="0"><code><span class="ln"><span class="n">14</span><span class="c">export function redactSafe(text: string): string {</span></span><span class="ln"><span class="n">15</span><span class="c">  return new PIIVault().mask(redactSecrets(text));</span></span><span class="ln"><span class="n">16</span><span class="c">}</span></span></code></pre>
-            </figure>
+  <h2>What the A/B tests actually showed</h2>
+  <p>Before assuming a local index speeds up coding agents, I ran controlled A/B tests with a small model on Playwright (2,625 files) and Django (5,702 files) on earlier builds. Cairn did not make agents faster, and cost intervals crossed zero:</p>
 
-            <figure class="panel" id="r4">
-              <figcaption>
-                <strong>tests/cairn/security-secrets.test.mjs</strong>
-                <span>L92–113 &middot; score 0.475 &middot; demoted test chunk</span>
-              </figcaption>
-              <pre class="code-lines" tabindex="0"><code><span class="ln"><span class="n">92</span><span class="c">const credentialAssignments = [</span></span><span class="ln"><span class="n">93</span><span class="c">  ['quoted string literal', 'const [REDACTED_SECRET:generic-credential];', 'gh0Stv2Kq7Lm1Rn8Xp3Zc'],</span></span><span class="ln"><span class="n">94</span><span class="c">  ['.env style bare value', 'API_KEY=[REDACTED_SECRET:generic-credential]', '…'],</span></span><span class="ln"><span class="n">..</span><span class="c">  /* remaining fixture rows truncated for display */</span></span><span class="ln"><span class="n">113</span><span class="c">];</span></span></code></pre>
-            </figure>
-          </div>
-        </div>
+  <div class="table-wrap">
+    <table>
+      <thead>
+        <tr><th scope="col">Experiment</th><th scope="col">Runs / arm</th><th scope="col">Wall time (B&minus;A)</th><th scope="col">95% interval</th></tr>
+      </thead>
+      <tbody>
+        <tr><td>Default hooks (ab6)</td><td class="n">24</td><td class="n">+2.17 s</td><td class="n">&minus;5.88 to +7.89 s</td></tr>
+        <tr><td>Follow-up (59b15ca)</td><td class="n">16</td><td class="n">+6.81 s</td><td class="n">+3.35 to +11.27 s</td></tr>
+        <tr><td>Cross-file references (31fd5bb)</td><td class="n">18</td><td class="n">+2.97 s</td><td class="n">&minus;1.78 to +10.56 s</td></tr>
+      </tbody>
+    </table>
+  </div>
 
-        <div class="wb-foot">
-          <span>Exact-literal (<code>--exact</code>), regex (<code>--regex</code>), definition kind (<code>--kind</code>), and caller graphs (<code>--refs</code>) share the same index.</span>
-          <span>Also includes <code>cairn optimize</code> for opt-in, read-only local session audits.</span>
-        </div>
-      </div>
-    </div>
-  </section>
+  <p>Exact-path file recall rose in ab6 (+21.5 pp), while total input tokens also went up. Full numbers and transcripts are in <a href="https://github.com/Nishanth1812/Cairn/blob/main/docs/context/ab-results.md">docs/context/ab-results.md</a>. On your own repositories, run <code>cairn context stats</code> to see observed adoption and fallbacks rather than estimated savings.</p>
 
-  <section id="architecture">
-    <div class="wrap">
-      <div class="section-head">
-        <span class="section-num">02 / Method</span>
-        <div>
-          <h2>Three stages, no remote service</h2>
-          <p class="section-intro">Every command runs against the repository checkout on disk and patches changed files incrementally after commits or branch switches.</p>
-        </div>
-      </div>
-      <div class="steps">
-        <div class="step">
-          <p class="step-kicker">Stage 01</p>
-          <h3>Chunk along symbol boundaries</h3>
-          <p>Files are parsed by pattern extractors across 16 languages and split above 60 lines or ~600 tokens. Gitignored files, binaries, symlinks, and common secret paths (<code>.env*</code>, keys) are excluded before indexing.</p>
-        </div>
-        <div class="step">
-          <p class="step-kicker">Stage 02</p>
-          <h3>Rank with BM25 and structure</h3>
-          <p>SQLite FTS5 weights file paths and symbol definitions above body mentions. Referenced definitions are boosted; tests, docs, and import-only blocks are demoted unless the query explicitly asks for them.</p>
-        </div>
-        <div class="step">
-          <p class="step-kicker">Stage 03</p>
-          <h3>Advisory setup and honest stats</h3>
-          <p><code>cairn context setup</code> writes managed instructions only by default. Claude Code lifecycle hooks are opt-in (<code>--hooks</code>). <code>cairn context stats</code> reports observed adoption and fallbacks, never invented savings.</p>
-        </div>
-      </div>
-    </div>
-  </section>
+  <h2>Where the data lives</h2>
+  <p>Everything stays on your computer in a SQLite database under your OS state directory. Cairn makes no network calls and uses no embeddings API.</p>
+  <ul>
+    <li>Ignored files, binaries, symlinks, and common secret paths (<code>.env*</code>, keys) are skipped.</li>
+    <li>Recognised credentials are redacted in output, but pattern detection is not exhaustive — do not index repositories holding secrets you cannot safely store locally.</li>
+    <li><code>cairn context setup</code> writes managed instructions only by default; Claude Code hooks are opt-in (<code>--hooks</code>) and removable with <code>--uninstall</code>.</li>
+    <li><code>cairn optimize audit</code> reads local assistant transcripts only when invoked explicitly with <code>--consent</code>.</li>
+  </ul>
 
-  <section id="benchmarks">
-    <div class="wrap">
-      <div class="section-head">
-        <span class="section-num">03 / Evidence</span>
-        <div>
-          <h2>It did not make agents faster</h2>
-          <p class="section-intro">Controlled A/B experiments with a small model on Playwright (2,625 files) and Django (5,702 files) on earlier builds. Wall time increased slightly and cost intervals crossed zero — published here so you can judge on real numbers.</p>
-        </div>
-      </div>
-
-      <div class="ab-grid">
-        <div class="ab-table-wrap">
-          <table class="ledger">
-            <thead>
-              <tr>
-                <th scope="col">Experiment</th>
-                <th scope="col">Runs / arm</th>
-                <th scope="col">Wall delta (B&minus;A)</th>
-                <th scope="col">95% Bootstrap CI</th>
-              </tr>
-            </thead>
-            <tbody>
-              <tr>
-                <td>Default hooks (ab6)</td>
-                <td class="num">24</td>
-                <td class="num pos">+2.17 s</td>
-                <td class="num">&minus;5.88 to +7.89 s</td>
-              </tr>
-              <tr>
-                <td>Follow-up (59b15ca)</td>
-                <td class="num">16</td>
-                <td class="num pos">+6.81 s</td>
-                <td class="num">+3.35 to +11.27 s</td>
-              </tr>
-              <tr>
-                <td>Cross-file refs (31fd5bb)</td>
-                <td class="num">18</td>
-                <td class="num pos">+2.97 s</td>
-                <td class="num">&minus;1.78 to +10.56 s</td>
-              </tr>
-            </tbody>
-          </table>
-          <p style="margin-top:1.15rem;font-size:.92rem;color:var(--slate)">In ab6, strict exact-path file recall rose +21.5 pp (+9.4 to +31.3 pp), while total input tokens also increased (+31,694) and overall speed did not improve. Read the <a href="https://github.com/Nishanth1812/Cairn/blob/main/docs/context/ab-results.md">full A/B report</a> or check your own workflow with <code>cairn context stats</code>.</p>
-        </div>
-
-        <figure class="forest-card" style="margin:0">
-          <p class="forest-title">Wall-time delta (seconds, B &minus; A)</p>
-          <p class="forest-sub">Points show paired mean; horizontal whiskers show 95% task-cluster bootstrap intervals. Left of zero is faster.</p>
-          <svg class="forest-svg" viewBox="0 0 420 185" role="img" aria-label="Forest plot of wall time deltas showing intervals crossing or above zero seconds">
-            <!-- Grid lines: range -10s to +15s; scale x = 140 + val * 10 -->
-            <g font-family="IBM Plex Mono, monospace" font-size="10" fill="currentColor" opacity=".55">
-              <line x1="90" y1="16" x2="90" y2="148" stroke="currentColor" stroke-dasharray="2 3" opacity=".35"/>
-              <line x1="190" y1="16" x2="190" y2="148" stroke="currentColor" stroke-dasharray="2 3" opacity=".35"/>
-              <line x1="240" y1="16" x2="240" y2="148" stroke="currentColor" stroke-dasharray="2 3" opacity=".35"/>
-              <line x1="290" y1="16" x2="290" y2="148" stroke="currentColor" stroke-dasharray="2 3" opacity=".35"/>
-              <line x1="340" y1="16" x2="340" y2="148" stroke="currentColor" stroke-dasharray="2 3" opacity=".35"/>
-              <text x="90" y="166" text-anchor="middle">-5s</text>
-              <text x="140" y="166" text-anchor="middle" font-weight="600">0s</text>
-              <text x="190" y="166" text-anchor="middle">+5s</text>
-              <text x="240" y="166" text-anchor="middle">+10s</text>
-              <text x="290" y="166" text-anchor="middle">+15s</text>
-            </g>
-            <!-- Zero reference line -->
-            <line x1="140" y1="12" x2="140" y2="152" stroke="currentColor" stroke-width="1.5" opacity=".7"/>
-            <!-- Axis baseline -->
-            <line x1="72" y1="148" x2="395" y2="148" stroke="currentColor" stroke-width="1" opacity=".3"/>
-            <!-- Row 1: Default hooks +2.17 [-5.88, +7.89] -> x: 81.2 to 218.9, mean 161.7 -->
-            <g>
-              <text x="4" y="45" font-family="IBM Plex Sans, sans-serif" font-size="11" fill="currentColor">ab6 hooks</text>
-              <line x1="81.2" y1="41" x2="218.9" y2="41" stroke="var(--ochre)" stroke-width="2"/>
-              <line x1="81.2" y1="36" x2="81.2" y2="46" stroke="var(--ochre)" stroke-width="1.5"/>
-              <line x1="218.9" y1="36" x2="218.9" y2="46" stroke="var(--ochre)" stroke-width="1.5"/>
-              <circle cx="161.7" cy="41" r="4.5" fill="var(--ochre)"/>
-              <text x="395" y="45" text-anchor="end" font-family="IBM Plex Mono, monospace" font-size="10.5" fill="currentColor">+2.17 s</text>
-            </g>
-            <!-- Row 2: Follow-up +6.81 [+3.35, +11.27] -> x: 173.5 to 252.7, mean 208.1 -->
-            <g>
-              <text x="4" y="87" font-family="IBM Plex Sans, sans-serif" font-size="11" fill="currentColor">Follow-up</text>
-              <line x1="173.5" y1="83" x2="252.7" y2="83" stroke="var(--ochre)" stroke-width="2"/>
-              <line x1="173.5" y1="78" x2="173.5" y2="88" stroke="var(--ochre)" stroke-width="1.5"/>
-              <line x1="252.7" y1="78" x2="252.7" y2="88" stroke="var(--ochre)" stroke-width="1.5"/>
-              <circle cx="208.1" cy="83" r="4.5" fill="var(--ochre)"/>
-              <text x="395" y="87" text-anchor="end" font-family="IBM Plex Mono, monospace" font-size="10.5" fill="currentColor">+6.81 s</text>
-            </g>
-            <!-- Row 3: Cross-file refs +2.97 [-1.78, +10.56] -> x: 122.2 to 245.6, mean 169.7 -->
-            <g>
-              <text x="4" y="129" font-family="IBM Plex Sans, sans-serif" font-size="11" fill="currentColor">Cross-refs</text>
-              <line x1="122.2" y1="125" x2="245.6" y2="125" stroke="var(--ochre)" stroke-width="2"/>
-              <line x1="122.2" y1="120" x2="122.2" y2="130" stroke="var(--ochre)" stroke-width="1.5"/>
-              <line x1="245.6" y1="120" x2="245.6" y2="130" stroke="var(--ochre)" stroke-width="1.5"/>
-              <circle cx="169.7" cy="125" r="4.5" fill="var(--ochre)"/>
-              <text x="395" y="129" text-anchor="end" font-family="IBM Plex Mono, monospace" font-size="10.5" fill="currentColor">+2.97 s</text>
-            </g>
-          </svg>
-        </figure>
-      </div>
-    </div>
-  </section>
-
-  <section id="install">
-    <div class="wrap two-col">
-      <div>
-        <span class="section-num">04 / Boundary &amp; Setup</span>
-        <h2 style="margin-top:.45rem">Stays on your machine</h2>
-        <p class="section-intro">No account, no embeddings API, no telemetry upload. Everything lives in your OS state directory (<code>%LOCALAPPDATA%\weft\state</code> on Windows, <code>$XDG_STATE_HOME/weft</code> elsewhere).</p>
-        <ul class="boundary-list">
-          <li><strong>Secret safety</strong><span>Common sensitive paths are skipped and recognised credentials are redacted in output. Detection is not exhaustive; do not index repositories holding secrets you cannot store locally.</span></li>
-          <li><strong>Session audit</strong><span><code>cairn optimize audit</code> reads local host transcripts only when explicitly invoked with <code>--consent</code>.</span></li>
-          <li><strong>Uninstall</strong><span><code>cairn context setup --uninstall</code> removes managed instructions and hooks while preserving other tools' hooks.</span></li>
-        </ul>
-      </div>
-
-      <div>
-        <div class="install-box">
-          <div class="install-head">
-            <span>Requires Node 24+</span>
-            <button type="button" class="copy-btn" id="copy-install">Copy</button>
-          </div>
-          <pre id="install-code" tabindex="0"><code>git clone https://github.com/Nishanth1812/Cairn.git
+  <h2>Install</h2>
+  <p>Requires Node 24 or newer. Pre-built tarballs are also attached to each <a href="https://github.com/Nishanth1812/Cairn/releases">GitHub release</a>.</p>
+  <pre tabindex="0"><code>git clone https://github.com/Nishanth1812/Cairn.git
 cd Cairn &amp;&amp; npm ci &amp;&amp; npm run build &amp;&amp; npm link
 cairn context init
-cairn context setup   <span class="cm"># Claude Code, Codex, OpenCode</span>
+cairn context setup    <span class="dim"># Claude Code, Codex, OpenCode</span>
 cairn doctor</code></pre>
-        </div>
-        <p class="install-note">Pre-built release tarballs are also attached to each <a href="https://github.com/Nishanth1812/Cairn/releases">GitHub release</a> (<code>npm i -g &lt;tarball&gt;</code>).</p>
-      </div>
-    </div>
-  </section>
 </main>
 
 <footer>
-  <div class="wrap footer-inner">
-    <div>Cairn &middot; GPL-3.0-only &middot; Local SQLite FTS5 code index</div>
-    <div class="footer-links">
-      <a href="https://github.com/Nishanth1812/Cairn">Repository</a>
-      <a href="https://github.com/Nishanth1812/Cairn/releases">Releases</a>
-      <a href="https://github.com/Nishanth1812/Cairn/blob/main/CHANGELOG.md">Changelog</a>
-      <a href="https://github.com/Nishanth1812/Cairn/blob/main/docs/context/ab-results.md">A/B Results</a>
-      <a href="https://github.com/Nishanth1812/Cairn/blob/main/SECURITY.md">Security</a>
-    </div>
-  </div>
+  <span>Cairn 0.3.1 &middot; GPL-3.0-only</span>
+  <span><a href="https://github.com/Nishanth1812/Cairn/blob/main/SECURITY.md">Security</a> &middot; <a href="https://github.com/Nishanth1812/Cairn/blob/main/CONTRIBUTING.md">Contributing</a></span>
 </footer>
-
-<script>
-document.documentElement.classList.add('js');
-const buttons = [...document.querySelectorAll('.stone-btn')];
-function selectChunk(btn) {
-  for (const b of buttons) {
-    const active = b === btn;
-    b.setAttribute('aria-pressed', String(active));
-    document.getElementById(b.dataset.panel).classList.toggle('on', active);
-  }
-}
-for (const b of buttons) b.addEventListener('click', () => selectChunk(b));
-selectChunk(buttons[0]);
-
-const copyBtn = document.getElementById('copy-install');
-if (copyBtn && navigator.clipboard) {
-  copyBtn.addEventListener('click', async () => {
-    const text = [
-      'git clone https://github.com/Nishanth1812/Cairn.git',
-      'cd Cairn && npm ci && npm run build && npm link',
-      'cairn context init',
-      'cairn context setup',
-      'cairn doctor'
-    ].join('\n');
-    try {
-      await navigator.clipboard.writeText(text);
-      copyBtn.textContent = 'Copied';
-      setTimeout(() => { copyBtn.textContent = 'Copy'; }, 1600);
-    } catch {}
-  });
-}
-</script>
 </body>
 </html>
