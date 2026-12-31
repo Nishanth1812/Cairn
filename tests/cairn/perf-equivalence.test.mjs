@@ -53,3 +53,32 @@ test('buildSearchExtra lists the same words as splitting every identifier', asyn
   }
   assert.equal(buildSearchExtra('retryRequest HTTPServer2 parse_v2Data plain snake_case \u00e9tatCourant'), expected('retryRequest HTTPServer2 parse_v2Data plain snake_case \u00e9tatCourant'));
 });
+
+test('fallbackCounts counts what the per-lookup SQL counted', async () => {
+  const { fallbackCounts } = await loadSource('telemetry/stats.ts');
+  const Database = (await import('better-sqlite3')).default;
+  const SWEEPS = "'Read-whole','Grep','Glob','Bash-search'";
+  const oracle = (db, since) => db.prepare(`SELECT COUNT(*) AS lookups, COALESCE(SUM(EXISTS(
+      SELECT 1 FROM tool_calls n WHERE (n.session = t.session OR (substr(t.session, -1) = '-' AND n.session >= t.session AND n.session <= t.session || char(1114111)))
+        AND n.tool IN (${SWEEPS}) AND n.id > t.id
+        AND n.id < COALESCE((SELECT MIN(w.id) FROM tool_calls w WHERE w.session = t.session AND w.tool IN ('search','context') AND w.id > t.id), 9223372036854775807))), 0) AS fellBack
+    FROM tool_calls t WHERE t.tool IN ('search','context') AND t.session IS NOT NULL AND (? IS NULL OR t.observed_at>=?)`).get(since, since);
+  const sessions = [null, '', '-', 's1', 's1-', 's1-a', 's1-a-', 's1-a-b', 's2-', 's2-agent-7', 's10-', 's1-\u00e9', 's1-\u{1f600}', '\u00e9-', '\u00e9-x', 'S1-A'];
+  const tools = ['search', 'context', 'Grep', 'Glob', 'Read', 'Read-whole', 'Bash-search', 'hook_prompt'];
+  const day = (n) => `2026-01-${String(n).padStart(2, '0')}T00:00:00.000Z`;
+  let fellBack = 0;
+  for (let round = 0; round < 400; round++) {
+    const db = new Database(':memory:');
+    db.exec('CREATE TABLE tool_calls (id INTEGER PRIMARY KEY, session TEXT, tool TEXT NOT NULL, observed_at TEXT NOT NULL)');
+    const insert = db.prepare('INSERT INTO tool_calls (session, tool, observed_at) VALUES (?, ?, ?)');
+    // Times are not in id order: clocks move, and `--since` must judge each lookup by its own.
+    for (let i = round % 40; i > 0; i--) insert.run(pick(sessions), pick(tools), day(1 + random(9)));
+    for (const since of [null, day(5), day(20)]) {
+      const expected = oracle(db, since);
+      assert.deepEqual(fallbackCounts(db, since), expected, `round ${round}, since ${since}`);
+      fellBack += expected.fellBack;
+    }
+    db.close();
+  }
+  assert.ok(fellBack > 100);
+});

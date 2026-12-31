@@ -13,6 +13,7 @@ The first lookup after upgrading indexes each repository once more.
 - Lookups check indexed files and folders for edits with synchronous calls, which cost less than routing each through promises.
 - `search --exact` narrows chunks with `LIKE` instead of lowering a copy of every chunk, and returns the same lines.
 - `search --regex` skips chunks that lack a literal every match must contain, when one can be proven.
+- `context stats` counts fallbacks in one pass over the telemetry rows instead of a query that scanned sweeps for every lookup.
 
 ### Fixes
 - A patched index now holds the same reference links and `--refs` sites as a full build. Patches used to drop links from unchanged files to common or short names such as `get`, and could keep stale rows.
