@@ -5,15 +5,15 @@
 The first lookup after upgrading indexes each repository once more.
 
 ### Performance
-- A patch after an edit recomputes only the files the change can reach, instead of every file that mentions any name in a changed file.
-- `cairn context index` without `--force` patches a small change (up to 200 files) in place, as lookups already did, instead of rebuilding the generation.
-- Indexing ranks reference targets with keys computed once per candidate, in the same order.
+- A patch after an edit recomputes only the files the change can reach, instead of every file that mentions any name in a changed file. On a 2,407-file repository, the lookup after one edited file went from 20.9 s of CPU time to 0.9 s, and after five from 12.0 s to 1.0 s.
+- `cairn context index` without `--force` patches a small change (up to 200 files) in place, as lookups already did, instead of rebuilding the generation. On the same repository, `index` after one edited file went from 42 s of CPU time to 1.1 s.
+- Indexing ranks reference targets with keys computed once per candidate, in the same order. With the next two entries, a forced index of 604 files used 12-21% less CPU time.
 - Token estimates for ASCII text are counted in a loop instead of a Unicode regex replace, with the same result.
 - Building search text skips identifiers without a capital letter, which never split.
-- Lookups check indexed files and folders for edits with synchronous calls, which cost less than routing each through promises.
-- `search --exact` narrows chunks with `LIKE` instead of lowering a copy of every chunk, and returns the same lines.
-- `search --regex` skips chunks that lack a literal every match must contain, when one can be proven.
-- `context stats` counts fallbacks in one pass over the telemetry rows instead of a query that scanned sweeps for every lookup.
+- Lookups check indexed files and folders for edits with synchronous calls, which cost less than routing each through promises. On a slow file system such as a network share this is slower: with 1 ms added to each call, `search --exact` over 2,407 files took 4 s instead of 1.6 s.
+- `search --exact` narrows chunks with `LIKE` instead of lowering a copy of every chunk, and returns the same lines. On 2,407 files a search for one identifier went from 530 ms to 380 ms, including the faster file checks above.
+- `search --regex` skips chunks that lack a literal every match must contain, when one can be proven. The same search as a pattern went from 520 ms to 250 ms.
+- `context stats` counts fallbacks in one pass over the telemetry rows instead of a query that scanned sweeps for every lookup. At 100,000 rows `stats` went from 780 ms to 470 ms.
 
 ### Fixes
 - A patched index now holds the same reference links and `--refs` sites as a full build. Patches used to drop links from unchanged files to common or short names such as `get`, and could keep stale rows.
