@@ -399,20 +399,20 @@ function sharedDirPrefix(a: string, b: string): number {
   return shared;
 }
 
-function rankTargetIds(sourceFileId: number, sourcePath: string, candidates: Array<{ id: number; fileId: number; path: string }>): number[] {
+const pathCollator = new Intl.Collator(); // the order of String#localeCompare, without its per-call lookup
+
+export function rankTargetIds(sourceFileId: number, sourcePath: string, candidates: Array<{ id: number; fileId: number; path: string }>): number[] {
   if (candidates.length <= 5) return candidates.map((c) => c.id);
   const sourceDir = sourcePath.slice(0, Math.max(0, sourcePath.lastIndexOf('/')));
-  return [...candidates].sort((a, b) => {
-    const aSameFile = a.fileId === sourceFileId ? 0 : 1;
-    const bSameFile = b.fileId === sourceFileId ? 0 : 1;
-    if (aSameFile !== bSameFile) return aSameFile - bSameFile;
-    const aSameDir = a.path.slice(0, Math.max(0, a.path.lastIndexOf('/'))) === sourceDir ? 0 : 1;
-    const bSameDir = b.path.slice(0, Math.max(0, b.path.lastIndexOf('/'))) === sourceDir ? 0 : 1;
-    if (aSameDir !== bSameDir) return aSameDir - bSameDir;
-    const sharedDelta = sharedDirPrefix(sourcePath, b.path) - sharedDirPrefix(sourcePath, a.path);
-    if (sharedDelta !== 0) return sharedDelta;
-    return a.path.localeCompare(b.path);
-  }).slice(0, 5).map((c) => c.id);
+  // Keys are computed once per candidate, not on every comparison: a common name can have thousands of candidates.
+  return candidates.map((c) => ({
+    id: c.id,
+    path: c.path,
+    otherFile: c.fileId === sourceFileId ? 0 : 1,
+    otherDir: c.path.slice(0, Math.max(0, c.path.lastIndexOf('/'))) === sourceDir ? 0 : 1,
+    shared: sharedDirPrefix(sourcePath, c.path),
+  })).sort((a, b) => a.otherFile - b.otherFile || a.otherDir - b.otherDir || b.shared - a.shared || pathCollator.compare(a.path, b.path))
+    .slice(0, 5).map((c) => c.id);
 }
 
 function populateReferenceEdges(db: Database.Database, generationId: number, paths?: string[]): void {
