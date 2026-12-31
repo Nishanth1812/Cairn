@@ -34,19 +34,26 @@ export interface ExactOptions { regex?: boolean; /** Lowercase part of the path,
 /** Rows matched per interruptible step: large enough that the step's own cost disappears, small enough to keep memory flat. */
 const ROWS_PER_STEP = 2000;
 
+// SQLite's LIKE folds ASCII case like lower() does, and reads the whole text without allocating a lowered copy of every chunk.
+// A pattern past this length is refused by SQLite, so longer needles are compared in JS alone (same result, slower).
+const MAX_LIKE_NEEDLE = 1000;
+const likePattern = (needle: string) => `%${needle.replace(/[\\%_]/g, '\\$&')}%`;
+
 /** Every line that contains `text` (case-insensitive, literal), as file:line. Semantic search ranks; this enumerates, for audits like "every reference to src/". */
 export function exactMatches(db: Database.Database, repoId: string, text: string, options: ExactOptions = {}): ExactMatch[] {
   const { regex = false, within = '', pathPrefix = '', maxMs = 5000 } = options;
   const generation = activeGeneration(db, repoId);
   if (generation === null || !text) return [];
-  // SQLite lower() is ASCII-only, so text with other characters skips the SQL filter and is compared in JS alone.
+  // SQLite lower() and LIKE are ASCII-only, so text with other characters skips the SQL filter and is compared in JS alone.
   const ascii = (value: string) => { for (let i = 0; i < value.length; i++) if (value.charCodeAt(i) > 0x7f) return false; return true; };
+  // The SQL filter only drops chunks that cannot match. Chunks never hold NUL (such files are skipped as binary), where LIKE would stop.
+  const filter = !regex && ascii(text) && text.length <= MAX_LIKE_NEEDLE ? likePattern(text) : null;
   const rows = db.prepare(`
     SELECT f.path AS path, c.start_line AS startLine, c.safe_text AS safeText
     FROM files f JOIN chunks c ON c.file_id = f.id
-    WHERE f.repo_id = ? AND f.generation_id = ? AND (? IS NULL OR instr(lower(c.safe_text), lower(?)) > 0) AND (? = '' OR instr(lower(? || f.path), ?) > 0)
+    WHERE f.repo_id = ? AND f.generation_id = ? AND (? IS NULL OR c.safe_text LIKE ? ESCAPE '\\') AND (? = '' OR instr(lower(? || f.path), ?) > 0)
     ORDER BY f.path, c.start_line
-  `).iterate(repoId, generation, regex || !ascii(text) ? null : text, text, ascii(within) ? within : '', pathPrefix, within) as IterableIterator<{ path: string; startLine: number; safeText: string }>;
+  `).iterate(repoId, generation, filter, filter, ascii(within) ? within : '', pathPrefix, within) as IterableIterator<{ path: string; startLine: number; safeText: string }>;
   const pattern = regex ? searchPattern(text) : null;
   const needle = text.toLocaleLowerCase(), seen = new Set<string>(), found: ExactMatch[] = [];
   let batch: Array<{ path: string; startLine: number; safeText: string }> = [];
