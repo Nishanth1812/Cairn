@@ -36,6 +36,12 @@ function wildcardReexportSpecifier(sourceLine: string): string | undefined {
   return sourceLine.match(/^\s*export\s+(?:type\s+)?\*(?:\s+as\s+[\w$]+)?\s+from\s+['"]([^'"]+)['"]/)?.[1];
 }
 
+/**
+ * A whole word of code. It takes in every character the full-text index keeps inside a token (letters, numbers, combining
+ * marks, private use), so a name found by this is also a token there: a patch finds the files to recompute through the index.
+ */
+export const WORD = /[\p{L}\p{M}\p{N}\p{Co}_$]+/gu;
+
 export function referenceSites(
   chunks: Array<{ startLine: number; safeText: string }>,
   symbols: Array<{ name: string; kind: string; startLine: number; endLine: number }>,
@@ -66,7 +72,7 @@ export function referenceSites(
       inImport = nextInImport;
       const groupName = owner?.name ?? 'module level';
       const symbolKind = owner?.kind ?? 'module';
-      for (const match of code.matchAll(/[\p{L}\p{N}_$]+/gu)) {
+      for (const match of code.matchAll(WORD)) {
         const identifier = match[0]!;
         if (!targetNames.has(identifier)) continue;
 // A declaration's own name is its first occurrence at or after its start line, whatever the language's keyword is.

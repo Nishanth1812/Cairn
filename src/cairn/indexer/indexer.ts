@@ -9,7 +9,7 @@ import { freeSpaceBytes, isStorageError, storageFailure } from '../storage/stora
 import { detectLanguage, extractSymbols } from './symbols.js';
 import { chunkText } from './chunker.js';
 import { buildSearchExtra, buildSearchText } from './searchText.js';
-import { referenceSites } from '../core/referenceSites.js';
+import { referenceSites, WORD } from '../core/referenceSites.js';
 import { walkRepository, type CandidateFile, type DirectorySnapshot, type PreviousFile } from './walker.js';
 
 export interface IndexSummary {
@@ -26,7 +26,7 @@ export function indexWaitBudgetMs(): number {
 type StoreStatements = { file: Database.Statement; symbol: Database.Statement; chunk: Database.Statement; meta: Database.Statement };
 
 // Bump when what is stored per file changes (symbol rules, chunking): refreshIndex then rebuilds every repo on its next lookup.
-export const INDEX_SCHEMA_VERSION = 11;
+export const INDEX_SCHEMA_VERSION = 12;
 
 function saveDirectories(db: Database.Database, generationId: number, directories: DirectorySnapshot[]): void {
   db.prepare('DELETE FROM index_directories WHERE generation_id = ?').run(generationId);
@@ -276,49 +276,102 @@ export function storeFile(db: Database.Database, repoId: string, generationId: n
   return { symbols: symbols.length, chunks: chunks.length };
 }
 
-/** Apply a small refresh inside the caller's transaction, including references and ranking edges. */
+/**
+ * A file's symbols keyed by path, name and position among the file's same-named symbols. An edge follows this key from a row
+ * that is replaced to the row that replaces it. The order must be the one populateReferenceEdges ranks candidates in.
+ */
+function keyedSymbols(db: Database.Database, fileId: number, path: string): Array<{ key: string; id: number; name: string }> {
+  const seen = new Map<string, number>();
+  return (db.prepare('SELECT id, name FROM symbols WHERE file_id = ? ORDER BY start_line, id').all(fileId) as Array<{ id: number; name: string }>).map(({ id, name }) => {
+    const position = seen.get(name) ?? 0;
+    seen.set(name, position + 1);
+    return { key: `${path}\0${name}\0${position}`, id, name };
+  });
+}
+
+/** Files whose indexed text can mention one of `names`, or undefined for every file of the generation. */
+function pathsMentioning(db: Database.Database, generationId: number, names: string[]): string[] | undefined {
+  if (names.some(name => !/[\p{L}\p{N}]/u.test(name))) return undefined; // `$` or `_` alone is not a full-text token
+  const find = db.prepare('SELECT DISTINCT f.path FROM chunk_fts JOIN chunks c ON c.id = chunk_fts.rowid JOIN files f ON f.id = c.file_id WHERE chunk_fts MATCH ? AND f.generation_id = ?');
+  const paths: string[] = [];
+  for (let offset = 0; offset < names.length; offset += 40) {
+    const match = names.slice(offset, offset + 40).map(name => `"${name.replaceAll('"', '""')}"`).join(' OR ');
+    for (const { path } of find.all(match, generationId) as Array<{ path: string }>) paths.push(path);
+  }
+  return paths;
+}
+
+/**
+ * Apply a small refresh inside the caller's transaction, leaving references and ranking edges as a full build would.
+ *
+ * Only what the change can reach is recomputed:
+ * - A file's reference sites depend on its own text and symbols, and on which names are defined anywhere. So another file's
+ *   sites change only when a name becomes defined or stops being defined.
+ * - A file's edges depend on its own text and on the candidate definitions of each name in it. While every file defines a
+ *   name the same number of times, ranking picks the same candidates, so edges into a replaced row move to the new symbol ids.
+ *   Otherwise the files that mention the name are recomputed.
+ */
 export function applyIndexChanges(db: Database.Database, repoId: string, generationId: number, changes: Array<{ path: string; file: CandidateFile | null; oldId?: number }>, removedIds: number[], now: string): void {
-  const namesFor = db.prepare('SELECT name FROM symbols WHERE file_id = ?');
-  const names = new Set<string>();
-  const definedBefore = new Set((db.prepare('SELECT DISTINCT s.name FROM symbols s JOIN files f ON f.id = s.file_id WHERE f.generation_id = ?').all(generationId) as Array<{ name: string }>).map(({ name }) => name));
-  const affected = new Set(changes.filter(change => change.file && !change.file.skipped).map(change => change.path));
+  const pathOf = db.prepare('SELECT path FROM files WHERE id = ?');
+  const incomingTo = db.prepare(`SELECT e.source_symbol_id AS sourceId, sf.path AS sourcePath, e.target_symbol_id AS targetId, e.target_text AS targetText, e.kind, e.confidence
+    FROM symbols t JOIN edges e ON e.target_symbol_id = t.id JOIN symbols s ON s.id = e.source_symbol_id JOIN files sf ON sf.id = s.file_id WHERE t.file_id = ?`);
   const ids = [...new Set([...removedIds, ...changes.flatMap(change => change.oldId === undefined ? [] : [change.oldId])])];
-  for (const id of ids) for (const { name } of namesFor.all(id) as Array<{ name: string }>) names.add(name);
+  // Read what the deletes will take with them: the symbols of the replaced rows and the edges that point at them.
+  const before: ReturnType<typeof keyedSymbols> = [];
+  const incoming: Array<{ sourceId: number; sourcePath: string; targetId: number; targetText: string; kind: string; confidence: number }> = [];
+  const replaced = new Set<string>();
+  for (const id of ids) {
+    const { path } = pathOf.get(id) as { path: string };
+    replaced.add(path);
+    before.push(...keyedSymbols(db, id, path));
+    for (const edge of incomingTo.all(id) as typeof incoming) incoming.push(edge);
+  }
   const remove = db.prepare('DELETE FROM files WHERE id = ?');
   for (const id of ids) remove.run(id);
+  // Between the deletes and the inserts, what is left is what the unchanged files define.
+  const elsewhere = new Set((db.prepare('SELECT DISTINCT s.name FROM symbols s JOIN files f ON f.id = s.file_id WHERE f.generation_id = ?').all(generationId) as Array<{ name: string }>).map(({ name }) => name));
   const findFile = db.prepare('SELECT id FROM files WHERE generation_id = ? AND path = ?');
+  const after: ReturnType<typeof keyedSymbols> = [];
+  const changed: string[] = [];
   for (const { file, path } of changes) {
     if (!file) continue;
     storeFile(db, repoId, generationId, file, now);
-    const inserted = findFile.get(generationId, path) as { id: number };
-    for (const { name } of namesFor.all(inserted.id) as Array<{ name: string }>) names.add(name);
+    after.push(...keyedSymbols(db, (findFile.get(generationId, path) as { id: number }).id, path));
+    if (!file.skipped) changed.push(path);
   }
-  const fileCount = (db.prepare('SELECT COUNT(*) AS n FROM files WHERE generation_id = ?').get(generationId) as { n: number }).n;
-  const TRIVIAL_NAMES = new Set(['id', 'get', 'set', 'name', 'run', 'map', 'key', 'val', 'err', 'res', 'req', 'ctx', 'db', 'fs']);
-  // Common names are skipped to keep a patch small, except when the name is newly defined: its callers have no reference rows yet.
-  const namesList = [...names].filter(name => fileCount <= 50 || !definedBefore.has(name) || (name.length > 2 && !TRIVIAL_NAMES.has(name)));
-  const allFiles = namesList.some(name => !/[\p{L}\p{N}]/u.test(name));
-  if (!allFiles) {
-    const candidates = db.prepare('SELECT DISTINCT f.path FROM chunk_fts JOIN chunks c ON c.id = chunk_fts.rowid JOIN files f ON f.id = c.file_id WHERE chunk_fts MATCH ? AND f.generation_id = ?');
-    for (let offset = 0; offset < namesList.length; offset += 40) {
-      const match = namesList.slice(offset, offset + 40).map(name => `"${name.replaceAll('"', '""')}"`).join(' OR ');
-      for (const { path } of candidates.all(match, generationId) as Array<{ path: string }>) affected.add(path);
+
+  const oldKeys = new Map(before.map(symbol => [symbol.id, symbol.key])), newIds = new Map(after.map(symbol => [symbol.key, symbol.id]));
+  const keptKeys = new Set(oldKeys.values());
+  // Names that some replaced file now defines more or fewer times than before.
+  const reshaped = new Set([...before.filter(symbol => !newIds.has(symbol.key)), ...after.filter(symbol => !keptKeys.has(symbol.key))].map(symbol => symbol.name));
+  const oldNames = new Set(before.map(symbol => symbol.name)), newNames = new Set(after.map(symbol => symbol.name));
+  // Names that became defined, or stopped being defined; always among the reshaped ones.
+  const flipped = [...reshaped].filter(name => oldNames.has(name) !== newNames.has(name) && !elsewhere.has(name));
+
+  const mentionReshaped = pathsMentioning(db, generationId, [...reshaped]);
+  const edgePaths = mentionReshaped && new Set([...changed, ...mentionReshaped]);
+  if (edgePaths) {
+    const restore = db.prepare('INSERT OR IGNORE INTO edges (source_symbol_id, target_symbol_id, target_text, kind, confidence) VALUES (?, ?, ?, ?, ?)');
+    for (const edge of incoming) {
+      // A replaced or recomputed source gets its edges from populateReferenceEdges; that covers every edge to a reshaped name.
+      if (replaced.has(edge.sourcePath) || edgePaths.has(edge.sourcePath) || reshaped.has(edge.targetText)) continue;
+      restore.run(edge.sourceId, newIds.get(oldKeys.get(edge.targetId)!), edge.targetText, edge.kind, edge.confidence);
     }
   }
-  const paths = allFiles ? undefined : [...affected];
-  if (!paths || paths.length) {
-    populateReferenceEdges(db, generationId, paths);
-    if (db.prepare('SELECT 1 FROM reference_index_generations WHERE generation_id = ?').get(generationId)) {
-      if (!paths) populateReferenceSites(db, generationId);
-      else for (let offset = 0; offset < paths.length; offset += 200) populateReferenceSites(db, generationId, paths.slice(offset, offset + 200));
-    }
-  }
+  const edgeList = edgePaths && [...edgePaths];
+  if (edgeList && !edgeList.length) return;
+  populateReferenceEdges(db, generationId, edgeList);
+  if (!db.prepare('SELECT 1 FROM reference_index_generations WHERE generation_id = ?').get(generationId)) return;
+  const mentionFlipped = pathsMentioning(db, generationId, flipped);
+  if (!mentionFlipped) return populateReferenceSites(db, generationId);
+  const sitePaths = [...new Set([...changed, ...mentionFlipped])];
+  for (let offset = 0; offset < sitePaths.length; offset += 200) populateReferenceSites(db, generationId, sitePaths.slice(offset, offset + 200));
 }
 
 
 export function populateReferenceSites(db: Database.Database, generationId: number, paths?: string[]): void {
   const files = db.prepare(`SELECT id, path FROM files WHERE generation_id = ?${paths ? ` AND path IN (${paths.map(() => '?').join(',')})` : ''}`).all(generationId, ...(paths ?? [])) as Array<{ id: number; path: string }>;
-  const getSymbols = db.prepare('SELECT name, kind, start_line AS startLine, end_line AS endLine FROM symbols WHERE file_id = ? ORDER BY start_line');
+  const getSymbols = db.prepare('SELECT name, kind, start_line AS startLine, end_line AS endLine FROM symbols WHERE file_id = ? ORDER BY start_line, id');
   const targetNames = new Set((db.prepare('SELECT DISTINCT s.name FROM symbols s JOIN files f ON f.id = s.file_id WHERE f.generation_id = ?').all(generationId) as Array<{ name: string }>).map(({ name }) => name));
   const getChunks = db.prepare('SELECT start_line AS startLine, safe_text AS safeText FROM chunks WHERE file_id = ? ORDER BY start_line');
   const insert = db.prepare('INSERT OR IGNORE INTO reference_sites (file_id, identifier, line, group_name, symbol_kind, reference_kind, specifier) VALUES (?, ?, ?, ?, ?, ?, ?)');
@@ -361,7 +414,7 @@ function rankTargetIds(sourceFileId: number, sourcePath: string, candidates: Arr
 }
 
 function populateReferenceEdges(db: Database.Database, generationId: number, paths?: string[]): void {
-  const symbols = db.prepare('SELECT s.id, s.file_id AS fileId, f.path AS path, s.name, s.start_line AS startLine, s.end_line AS endLine FROM symbols s JOIN files f ON f.id = s.file_id WHERE f.generation_id = ? ORDER BY f.path, s.start_line').all(generationId) as Array<{ id: number; fileId: number; path: string; name: string; startLine: number; endLine: number }>;
+  const symbols = db.prepare('SELECT s.id, s.file_id AS fileId, f.path AS path, s.name, s.start_line AS startLine, s.end_line AS endLine FROM symbols s JOIN files f ON f.id = s.file_id WHERE f.generation_id = ? ORDER BY f.path, s.start_line, s.id').all(generationId) as Array<{ id: number; fileId: number; path: string; name: string; startLine: number; endLine: number }>;
   const targets = new Map<string, Array<{ id: number; fileId: number; path: string }>>();
   const byFile = new Map<number, typeof symbols>();
   const pathByFileId = new Map<number, string>();
@@ -401,7 +454,7 @@ function populateReferenceEdges(db: Database.Database, generationId: number, pat
       for (let i = active.length - 1; i >= 0; i--) if (active[i]!.endLine < line) active.splice(i, 1);
       const source = active.reduce<(typeof owners)[number] | undefined>((best, symbol) => !best || symbol.endLine - symbol.startLine < best.endLine - best.startLine ? symbol : best, undefined);
       if (!source || (counts.get(source.id)?.size ?? 0) >= 100) continue;
-      for (const [name] of lines[offset]!.matchAll(/[A-Za-z_$][\w$]*/g)) {
+      for (const [name] of lines[offset]!.matchAll(WORD)) {
         const matches = targets.get(name);
         if (!matches?.length) continue;
         const cacheKey = `${chunk.fileId}:${name}`;

@@ -1,5 +1,16 @@
 # Changelog
 
+## Unreleased
+
+The first lookup after upgrading indexes each repository once more.
+
+### Performance
+- A patch after an edit recomputes only the files the change can reach, instead of every file that mentions any name in a changed file.
+
+### Fixes
+- A patched index now holds the same reference links and `--refs` sites as a full build. Patches used to drop links from unchanged files to common or short names such as `get`, and could keep stale rows.
+- Reference links are found in whole words, as `--refs` sites are, so `10px` no longer links to a symbol named `px`.
+
 ## 0.3.1 (2026-12-25)
 
 The first run after upgrading migrates the state database and indexes each repository once more.
