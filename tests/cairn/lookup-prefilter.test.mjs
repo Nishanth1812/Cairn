@@ -52,3 +52,28 @@ test('indexed text cannot hold NUL, where LIKE would stop reading', async () => 
     assert.equal((await readCandidate(join(dir, 'a.ts'), 'a.ts', { mtimeMs: 0, size: 13 })).skipped, 'binary');
   } finally { await rm(dir, { recursive: true, force: true }); }
 });
+
+test('--regex finds every line the pattern matches, with or without a required literal', async () => {
+  const { exactMatches, requiredLiteral, searchPattern } = await loadSource('context/lookup.ts');
+  // U+017F and U+212A match s and k only under the u or v flag. The prefilter relies on neither being set.
+  assert.equal(searchPattern('a').flags, 'i');
+  for (const [pattern, literal] of [['retryRequest', 'retryRequest'], ['abc?def', 'def'], ['abc+def', 'abc'], ['a\\.b_c%', 'a.b_c%'], ['\\x41bcd', null], ['foo\\d+bar', 'foo'], ['foo|bar', null], ['(abc)?', null], ['abc{0}', null], ['ab.cd', null]]) {
+    assert.equal(requiredLiteral(searchPattern(pattern).source), literal, pattern);
+  }
+  // Fewer chunks than above and a long limit: thousands of searches, on a machine that may be running every other test.
+  const lines = [...chunks.slice(0, 60), 'ask a\u017fk \u212a', 'foo12bar abccdef abdef', 'A.B_C% x/y \\z', 'Abcd \u0041 kkk {0} ab{,2}'];
+  const db = indexOf(lines);
+  const atoms = [...PIECES.filter((piece) => !'\\.'.includes(piece)), 'abc', 'foo', 'ask', '\\.', '\\\\', '\\/', '\\-', '\\d', '\\w', '\\s', '\\b', '\\B', '\\x41', '\\u0041', '\\u212a', '\\u017f', '\\k', '\\c', '\\1', '\\0', '\\_', '\\ ', '.', '*', '+', '?', '*?', '{2}', '{0,}', '{', '}', '(', ')', '[', ']', '[ab]', '|', '\\|', '^', '$'];
+  let checked = 0, narrowed = 0;
+  for (let round = 0; round < 3000; round++) {
+    const text = Array.from({ length: 1 + random(7) }, () => pick(atoms)).join('');
+    let pattern;
+    try { pattern = searchPattern(text); } catch { continue; }
+    const expected = everyLine(lines).filter((entry) => pattern.test(entry.text));
+    assert.deepEqual(keys(exactMatches(db, 'r', text, { regex: true, maxMs: 60_000 })), keys(expected), JSON.stringify(text));
+    checked++;
+    if (requiredLiteral(pattern.source) !== null && expected.length) narrowed++;
+  }
+  assert.ok(checked > 1000 && narrowed > 25, `${checked} patterns, ${narrowed} narrowed with a match`);
+  db.close();
+});

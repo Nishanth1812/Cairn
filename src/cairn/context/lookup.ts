@@ -39,6 +39,38 @@ const ROWS_PER_STEP = 2000;
 const MAX_LIKE_NEEDLE = 1000;
 const likePattern = (needle: string) => `%${needle.replace(/[\\%_]/g, '\\$&')}%`;
 
+/**
+ * A literal that every match of `pattern` must contain (case-insensitively, ASCII only), or null when none can be proven.
+ * Conservative on purpose: any group, class, alternation or brace gives up, and an atom that may match zero times (`?`, `*`) is dropped.
+ * Assumes searchPattern's flags (`i` alone): with `u` or `v`, non-ASCII letters such as U+017F and U+212A also match ASCII ones,
+ * which SQLite does not fold, and escapes parse differently.
+ */
+export function requiredLiteral(pattern: string): string | null {
+  if (/[()[\]{}|]/.test(pattern)) return null;
+  let best = '', run = '', lastIsLiteral = false;
+  const flush = () => { if (run.length > best.length) best = run; run = ''; lastIsLiteral = false; };
+  for (let i = 0; i < pattern.length; i++) {
+    const c = pattern[i]!;
+    if (c === '\\') {
+      const next = pattern[i + 1] ?? '';
+      // An escaped punctuation mark is itself; an escaped letter or digit (\d, \w, \x41, \u0041) is not a plain character.
+      if (/[\\^$.*+?/-]/.test(next)) { run += next; lastIsLiteral = true; i++; continue; }
+      flush();
+      if (/[A-Za-z0-9]/.test(next)) while (/[A-Za-z0-9]/.test(pattern[i + 2] ?? '')) i++;
+      i++;
+    } else if (/[*?]/.test(c)) {
+      if (lastIsLiteral) run = run.slice(0, -1); // the atom before may match zero times, so it is not required
+      flush();
+    } else if (c === '+') {
+      flush(); // the atom before is required once, but the next one is not adjacent to it
+    } else if (c.charCodeAt(0) >= 0x20 && c.charCodeAt(0) < 0x7f && !/[.^$]/.test(c)) {
+      run += c; lastIsLiteral = true;
+    } else flush(); // ., ^, $, and non-ASCII characters
+  }
+  flush();
+  return best.length >= 3 ? best : null;
+}
+
 /** Every line that contains `text` (case-insensitive, literal), as file:line. Semantic search ranks; this enumerates, for audits like "every reference to src/". */
 export function exactMatches(db: Database.Database, repoId: string, text: string, options: ExactOptions = {}): ExactMatch[] {
   const { regex = false, within = '', pathPrefix = '', maxMs = 5000 } = options;
@@ -46,15 +78,17 @@ export function exactMatches(db: Database.Database, repoId: string, text: string
   if (generation === null || !text) return [];
   // SQLite lower() and LIKE are ASCII-only, so text with other characters skips the SQL filter and is compared in JS alone.
   const ascii = (value: string) => { for (let i = 0; i < value.length; i++) if (value.charCodeAt(i) > 0x7f) return false; return true; };
-  // The SQL filter only drops chunks that cannot match. Chunks never hold NUL (such files are skipped as binary), where LIKE would stop.
-  const filter = !regex && ascii(text) && text.length <= MAX_LIKE_NEEDLE ? likePattern(text) : null;
+  const pattern = regex ? searchPattern(text) : null;
+  // The SQL filter only drops rows that cannot match: the needle (or a literal every regex match must contain) is a substring of the chunk.
+  // Chunks never hold NUL (such files are skipped as binary), where LIKE would stop.
+  const literal = pattern ? requiredLiteral(pattern.source) : ascii(text) ? text : null;
+  const filter = literal !== null && literal.length <= MAX_LIKE_NEEDLE ? likePattern(literal) : null;
   const rows = db.prepare(`
     SELECT f.path AS path, c.start_line AS startLine, c.safe_text AS safeText
     FROM files f JOIN chunks c ON c.file_id = f.id
     WHERE f.repo_id = ? AND f.generation_id = ? AND (? IS NULL OR c.safe_text LIKE ? ESCAPE '\\') AND (? = '' OR instr(lower(? || f.path), ?) > 0)
     ORDER BY f.path, c.start_line
   `).iterate(repoId, generation, filter, filter, ascii(within) ? within : '', pathPrefix, within) as IterableIterator<{ path: string; startLine: number; safeText: string }>;
-  const pattern = regex ? searchPattern(text) : null;
   const needle = text.toLocaleLowerCase(), seen = new Set<string>(), found: ExactMatch[] = [];
   let batch: Array<{ path: string; startLine: number; safeText: string }> = [];
   const scan = () => {
