@@ -42,6 +42,8 @@ Search: cairn context search "<words>" [repo] ranks code by relevance.
   --limit N caps the list. Run from a folder of repos to search all of them.
   Words after -- are searched as text, even when they start with a dash: search --exact -- --primary-color
 
+Index: cairn context index [repo] updates the index, patching a small change in place. --force rebuilds it from scratch.
+
 Verify: cairn context verify [--timeout <seconds>] -- <command> runs a check and records its result (default limit 120 s).
 
 Global flags: --json --quiet --verbose --help --version`;

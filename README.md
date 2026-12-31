@@ -35,7 +35,7 @@ After upgrading, run `cairn context setup` to refresh managed instructions. If y
 ## Use
 
 Run these from any git repo. The first lookup indexes it; later lookups refresh only what changed.
-Normal lookups search the local index instead of rereading every file. To detect edits, each lookup still checks indexed file and directory metadata, so refresh time grows with repository size. Up to 200 changed files, for example after a branch switch, update the active index; more rebuild it. Automatic onboarding defaults to a limit of 20,000 tracked files.
+Normal lookups search the local index instead of rereading every file. To detect edits, each lookup still checks indexed file and directory metadata, so refresh time grows with repository size. Up to 200 changed files, for example after a branch switch, update the active index; more rebuild it. `cairn context index` follows the same rule; `--force` rebuilds from scratch. Automatic onboarding defaults to a limit of 20,000 tracked files.
 
 ```sh
 cairn context "where is auth handled"      # ranked snippets packed to a token budget

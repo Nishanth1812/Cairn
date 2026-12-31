@@ -6,6 +6,7 @@ The first lookup after upgrading indexes each repository once more.
 
 ### Performance
 - A patch after an edit recomputes only the files the change can reach, instead of every file that mentions any name in a changed file.
+- `cairn context index` without `--force` patches a small change (up to 200 files) in place, as lookups already did, instead of rebuilding the generation.
 
 ### Fixes
 - A patched index now holds the same reference links and `--refs` sites as a full build. Patches used to drop links from unchanged files to common or short names such as `get`, and could keep stale rows.

@@ -37,7 +37,9 @@ function saveDirectories(db: Database.Database, generationId: number, directorie
 export async function indexRepository(
   db: Database.Database, repoId: string, repoRoot: string, options: { force?: boolean } = {},
 ): Promise<IndexSummary> {
-  return withIndexLock(db, repoId, () => indexRepositoryLocked(db, repoId, repoRoot, options));
+  // patchSmall: a small change to a ready generation is applied in place, as refresh does, instead of copying every row and
+  // recomputing references for the whole repository. `force`, a schema change or more than 200 changed files still rebuild.
+  return withIndexLock(db, repoId, () => indexRepositoryLocked(db, repoId, repoRoot, { ...options, patchSmall: true }));
 }
 
 /** A lock whose holder has not re-stamped it for this long is presumed dead (hung, or its pid was reused by another process). */
