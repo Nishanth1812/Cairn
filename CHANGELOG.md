@@ -9,6 +9,7 @@ The first lookup after upgrading indexes each repository once more.
 - `cairn context index` without `--force` patches a small change (up to 200 files) in place, as lookups already did, instead of rebuilding the generation.
 - Indexing ranks reference targets with keys computed once per candidate, in the same order.
 - Token estimates for ASCII text are counted in a loop instead of a Unicode regex replace, with the same result.
+- Building search text skips identifiers without a capital letter, which never split.
 
 ### Fixes
 - A patched index now holds the same reference links and `--refs` sites as a full build. Patches used to drop links from unchanged files to common or short names such as `get`, and could keep stale rows.

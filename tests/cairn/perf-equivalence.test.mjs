@@ -42,3 +42,14 @@ test('estimateTokens counts symbols as the Unicode regex did', async () => {
     assert.equal(estimateTokens(text), expected(text), JSON.stringify(text));
   }
 });
+
+test('buildSearchExtra lists the same words as splitting every identifier', async () => {
+  const { buildSearchExtra, splitIdentifier } = await loadSource('indexer/searchText.ts');
+  const expected = (text) => [...new Set([...text.matchAll(/[A-Za-z][A-Za-z0-9]*/g)].flatMap(([name]) => splitIdentifier(name)))].join(' ').slice(0, 4000);
+  const pieces = ['a', 'b', 'Z', 'Q', '7', '_', '$', ' ', '.', '-', '\n', '\u00e9', '\u00c9', '\u00df', '\u0130', '\u212a', '\u65e5'];
+  for (let round = 0; round < 3000; round++) {
+    const text = Array.from({ length: random(60) }, () => pick(pieces)).join('');
+    assert.equal(buildSearchExtra(text), expected(text), JSON.stringify(text));
+  }
+  assert.equal(buildSearchExtra('retryRequest HTTPServer2 parse_v2Data plain snake_case \u00e9tatCourant'), expected('retryRequest HTTPServer2 parse_v2Data plain snake_case \u00e9tatCourant'));
+});
