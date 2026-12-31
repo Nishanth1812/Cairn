@@ -1,15 +1,13 @@
 import type Database from 'better-sqlite3';
 import { spawn } from 'node:child_process';
 import { randomUUID } from 'node:crypto';
-import { existsSync, readFileSync, rmSync, statSync, writeFileSync } from 'node:fs';
-import { lstat, stat } from 'node:fs/promises';
+import { existsSync, lstatSync, readFileSync, rmSync, statSync, writeFileSync } from 'node:fs';
 import { basename, dirname, join, resolve } from 'node:path';
 import { applyIndexChanges, backgroundLockPath, clearDeadBackgroundLock, indexLockPath, INDEX_SCHEMA_VERSION, indexRepository, indexRepositoryLocked, indexWaitBudgetMs, IndexingInProgress, withIndexLock } from './indexer.js';
 import { MAX_CONCURRENT_READS, mapLimited, readCandidate } from './walker.js';
 import type { Stats } from 'node:fs';
 
 const PATCH_LIMIT = 200;
-const STAT_BATCH_SIZE = 128;
 export type Refresh = 'fresh' | 'patched' | 'reindexed' | 'none';
 
 /**
@@ -17,14 +15,21 @@ export type Refresh = 'fresh' | 'patched' | 'reindexed' | 'none';
  * about the file, so the row is kept and the next lookup tries again rather than dropping searchable content.
  * A symlink counts as gone, as in the walk: following it would index a file outside the repository.
  */
-async function statIndexed(path: string): Promise<Stats | 'gone' | 'unknown'> {
+// Synchronous on purpose: a lookup stats every indexed file, and each promise-based lstat cost several times the syscall itself.
+// The async form ran at most libuv's four threads at once, so a slow or network file system has at most that much to lose.
+function statIndexed(path: string): Stats | 'gone' | 'unknown' {
   try {
-    const info = await lstat(path);
+    const info = lstatSync(path);
     return info.isFile() ? info : 'gone';
   } catch (error) {
     const code = (error as NodeJS.ErrnoException).code;
     return code === 'ENOENT' || code === 'ENOTDIR' ? 'gone' : 'unknown';
   }
+}
+
+/** `stat` that yields null instead of throwing: a missing or unreadable entry reads as "absent". */
+function statOrNull(path: string): Stats | null {
+  try { return statSync(path); } catch { return null; }
 }
 
 function alive(pid: number | undefined): boolean {
@@ -120,24 +125,22 @@ async function refreshIndexLocked(db: Database.Database, repoId: string, root: s
   const rows = db.prepare('SELECT id, path, mtime_ms AS mtimeMs, size_bytes AS sizeBytes FROM files WHERE generation_id = ?').all(generation) as Array<{ id: number; path: string; mtimeMs: number; sizeBytes: number }>;
   const changed: Array<{ row: (typeof rows)[number]; info: { mtimeMs: number; size: number } }> = [];
   const gone: number[] = [];
-  await mapLimited(rows, MAX_CONCURRENT_READS, async (row) => {
-    const info = await statIndexed(join(root, row.path));
+  for (const row of rows) {
+    const info = statIndexed(join(root, row.path));
     if (info === 'gone') gone.push(row.id);
     else if (info !== 'unknown' && (Math.round(info.mtimeMs) !== row.mtimeMs || info.size !== row.sizeBytes)) changed.push({ row, info });
-  });
+  }
 
   let structural = false;
   if (options.reindex) {
     const directories = db.prepare('SELECT path, mtime_ms AS mtimeMs, ignore_mtime_ms AS ignoreMtimeMs, ignore_size AS ignoreSize FROM index_directories WHERE generation_id = ?').all(generation) as Array<{ path: string; mtimeMs: number | null; ignoreMtimeMs: number | null; ignoreSize: number | null }>;
     if (!directories.length) structural = true;
-    for (let offset = 0; offset < directories.length; offset += STAT_BATCH_SIZE) {
-      await Promise.all(directories.slice(offset, offset + STAT_BATCH_SIZE).map(async (directory) => {
-        const [info, ignore] = await Promise.all([
-          stat(join(root, directory.path)).catch(() => null),
-          stat(join(root, directory.path, '.gitignore')).catch(() => null),
-        ]);
-        if (!info || directory.mtimeMs === null || Math.round(info.mtimeMs) !== directory.mtimeMs || (ignore ? Math.round(ignore.mtimeMs) : null) !== directory.ignoreMtimeMs || (ignore?.size ?? null) !== directory.ignoreSize) structural = true;
-      }));
+    // The first directory that differs settles the answer.
+    for (let index = 0; index < directories.length && !structural; index++) {
+      const directory = directories[index]!;
+      const info = statOrNull(join(root, directory.path));
+      const ignore = statOrNull(join(root, directory.path, '.gitignore'));
+      if (!info || directory.mtimeMs === null || Math.round(info.mtimeMs) !== directory.mtimeMs || (ignore ? Math.round(ignore.mtimeMs) : null) !== directory.ignoreMtimeMs || (ignore?.size ?? null) !== directory.ignoreSize) structural = true;
     }
   }
   if (options.reindex && (structural || changed.length + gone.length > PATCH_LIMIT)) {

@@ -10,6 +10,7 @@ The first lookup after upgrading indexes each repository once more.
 - Indexing ranks reference targets with keys computed once per candidate, in the same order.
 - Token estimates for ASCII text are counted in a loop instead of a Unicode regex replace, with the same result.
 - Building search text skips identifiers without a capital letter, which never split.
+- Lookups check indexed files and folders for edits with synchronous calls, which cost less than routing each through promises.
 
 ### Fixes
 - A patched index now holds the same reference links and `--refs` sites as a full build. Patches used to drop links from unchanged files to common or short names such as `get`, and could keep stale rows.
