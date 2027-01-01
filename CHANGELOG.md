@@ -5,9 +5,9 @@
 The first lookup after upgrading indexes each repository once more.
 
 ### Performance
-- A patch after an edit recomputes only the files the change can reach, instead of every file that mentions any name in a changed file. On a 2,407-file repository, the lookup after one edited file went from 20.9 s of CPU time to 0.9 s, and after five from 12.0 s to 1.0 s.
+- A patch after an edit recomputes only the files the change can reach, instead of every file that mentions any name in a changed file. On a 2,407-file repository, the lookup after one edited file went from 20.9 s of CPU time to 0.9 s, and after five from 12.0 s to 1.0 s. The gain depends on the files: an edit to one that few others mention was already fast and gains little.
 - `cairn context index` without `--force` patches a small change (up to 200 files) in place, as lookups already did, instead of rebuilding the generation. On the same repository, `index` after one edited file went from 42 s of CPU time to 1.1 s.
-- Indexing ranks reference targets with keys computed once per candidate, in the same order. With the next two entries, a forced index of 604 files used 12-21% less CPU time.
+- Indexing ranks reference targets with keys computed once per candidate, in the same order. With the next two entries, a forced index of 604 files used 8-21% less CPU time.
 - Token estimates for ASCII text are counted in a loop instead of a Unicode regex replace, with the same result.
 - Building search text skips identifiers without a capital letter, which never split.
 - Lookups check indexed files and folders for edits with synchronous calls, which cost less than routing each through promises. On a slow file system such as a network share this is slower: with 1 ms added to each call, `search --exact` over 2,407 files took 4 s instead of 1.6 s.
