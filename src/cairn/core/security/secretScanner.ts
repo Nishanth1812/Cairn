@@ -56,6 +56,9 @@ const patterns: readonly Pattern[] = [
 
 const entropyCandidate = /[A-Za-z0-9+/=]{40,}/g;
 const entropyHint = /(?:key|secret|token|password|passwd|credential|bearer|session|authorization)\b/i;
+// Absolute POSIX paths (e.g. macOS /var/folders/.../T/...) can exceed 40 chars of [A-Za-z0-9/] and score >4.5 bits
+// when a line also mentions "session"; do not redact filesystem paths as base64 high-entropy secrets.
+const posixPathCandidate = /^\/(?:var|private|tmp|Users|home|opt|usr|etc|mnt|Volumes|Library|System|Applications)\/[^+=]*\//;
 
 function shannonEntropy(value: string): number {
   const counts = new Map<string, number>();
@@ -106,6 +109,7 @@ export function scanText(text: string): SecretFinding[] {
     if (entropyHint.test(line)) {
       entropyCandidate.lastIndex = 0;
       for (const match of line.matchAll(entropyCandidate)) {
+        if (posixPathCandidate.test(match[0])) continue;
         if (shannonEntropy(match[0]) <= 4.5) continue;
         const start = lineOffset + (match.index ?? 0);
         findings.push({ type: 'high-entropy-string', start, end: start + match[0].length });

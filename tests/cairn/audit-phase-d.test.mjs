@@ -8,6 +8,7 @@ import { tmpdir } from 'node:os';
 import { dirname, join, resolve } from 'node:path';
 import { test } from 'node:test';
 import { isolatedHome } from './isolatedHome.mjs';
+import { loadSource } from './sourceModule.mjs';
 import { stateDbPath } from './stateDb.mjs';
 
 const BIN = resolve('bin/cairn.mjs');
@@ -57,6 +58,16 @@ test('explicit --home isolates optimize audit and sessions from CODEX_HOME, XDG_
     rmSync(isolated, { recursive: true, force: true, maxRetries: 30, retryDelay: 200 });
     rmSync(realStore, { recursive: true, force: true, maxRetries: 30, retryDelay: 200 });
   }
+});
+
+test('high-entropy secret scanner does not redact macOS /var/folders temp paths on lines mentioning session', async () => {
+  const { redactSecrets } = await loadSource('core/security/secretScanner.ts');
+  const macPath = '/var/folders/24/8k48jl6d249nqfxwsl6xvm0000gn/T/cairn-opt-iso-AbCdEf/.codex/sessions';
+  const line = `No Codex local data found at ${macPath}. Either Codex has not run here, or its session data lives somewhere else.`;
+  assert.equal(redactSecrets(line), line);
+  // Real high-entropy base64 tokens on a line mentioning session are still redacted.
+  const secret = 'session_secret=AbCdEf0123456789+GhIjKlMnOpQrStUvWxYz/9876543210==';
+  assert.match(redactSecrets(secret), /REDACTED_SECRET/);
 });
 
 test('newly created Windows state directory has owner-only DACL (SEC-01)', { skip: process.platform !== 'win32' && 'Windows ACL check only' }, () => {
