@@ -1,5 +1,11 @@
-import { spawnSync } from 'node:child_process';
+import { spawn, spawnSync } from 'node:child_process';
 import { userInfo } from 'node:os';
+
+function ownerGrantArgs(dirPath: string): string[] | null {
+  const user = userInfo().username;
+  if (!user) return null;
+  return [dirPath, '/inheritance:r', '/grant:r', `${user}:(OI)(CI)F`, '*S-1-5-18:(OI)(CI)F'];
+}
 
 /**
  * On Windows, POSIX `mode: 0o700` is ignored and new directories inherit parent ACLs (which may include
@@ -9,13 +15,23 @@ import { userInfo } from 'node:os';
 export function restrictDirectoryToOwnerSync(dirPath: string): void {
   if (process.platform !== 'win32') return;
   try {
-    const user = userInfo().username;
-    if (!user) return;
-    spawnSync('icacls', [dirPath, '/inheritance:r', '/grant:r', `${user}:(OI)(CI)F`, '*S-1-5-18:(OI)(CI)F'], {
+    const args = ownerGrantArgs(dirPath);
+    if (!args) return;
+    spawnSync('icacls', args, {
       stdio: 'ignore',
       windowsHide: true,
       timeout: 5000,
     });
+  } catch { /* best effort on hosts without icacls */ }
+}
+
+/** Non-blocking variant for latency-sensitive hooks so ACL setup never consumes the hook time budget. */
+export function restrictDirectoryToOwnerDetached(dirPath: string): void {
+  if (process.platform !== 'win32') return;
+  try {
+    const args = ownerGrantArgs(dirPath);
+    if (!args) return;
+    spawn('icacls', args, { detached: true, stdio: 'ignore', windowsHide: true }).unref();
   } catch { /* best effort on hosts without icacls */ }
 }
 

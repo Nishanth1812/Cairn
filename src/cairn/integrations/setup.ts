@@ -23,11 +23,12 @@ export async function setupWeft(options: SetupOptions) {
       results.push(options.uninstall || (!options.hooks && !options.toolHints)
         ? await uninstallClaudeHooks({ home: options.home, global: true, dryRun: options.dryRun })
         : await installClaudeHooks({ home: options.home, global: true, dryRun: options.dryRun, bin, toolHints: options.toolHints }));
-      if (options.uninstall) results.push(await removeManagedInstructions(join(dir, 'CLAUDE.md'), options.dryRun));
-      else results.push(await syncInstructions(join(dir, 'CLAUDE.md'), CLAUDE_CODE_GUIDELINES, options.dryRun));
+      const claudePath = join(dir, 'CLAUDE.md');
+      if (options.uninstall) results.push(await removeManagedInstructions(claudePath, options.dryRun));
+      else results.push({ path: claudePath, ...await syncInstructions(claudePath, CLAUDE_CODE_GUIDELINES, options.dryRun) });
     } else {
       const instructionPath = join(dir, 'AGENTS.md');
-      if (!options.uninstall) results.push(await syncInstructions(instructionPath, CODEX_GUIDELINES, options.dryRun));
+      if (!options.uninstall) results.push({ path: instructionPath, ...await syncInstructions(instructionPath, CODEX_GUIDELINES, options.dryRun) });
       else results.push(await removeManagedInstructions(instructionPath, options.dryRun));
     }
   }

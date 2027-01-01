@@ -51,7 +51,7 @@ for (const [name, content] of Object.entries(damaged)) {
     assert.equal(first.matches, false);
     assert.match(first.diff, /Damaged managed block markers/);
     const doctor = cli(['doctor']);
-    assert.equal(doctor.status, 0, doctor.stderr);
+    assert.equal(doctor.status, 4, doctor.stderr);
     assert.match(doctor.stdout, /claude-code instructions: conflict \(Damaged managed block markers in .*; fix: keep one BEGIN and one END marker/);
   });
 }

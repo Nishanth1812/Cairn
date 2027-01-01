@@ -18,6 +18,19 @@ The first lookup after upgrading indexes each repository once more.
 ### Fixes
 - A patched index now holds the same reference links and `--refs` sites as a full build. Patches used to drop links from unchanged files to common or short names such as `get`, and could keep stale rows.
 - Reference links are found in whole words, as `--refs` sites are, so `10px` no longer links to a symbol named `px`.
+- Task checkpoints (`checkpoint`, `task checkpoint`, Stop/PreCompact hooks) now preserve prior objective, findings, decisions, verification, and next action instead of blanking them.
+- Repository walking now honours Git's full exclude stack (`.gitignore`, `.git/info/exclude`, `core.excludesFile`), skips symlinked repo ignore files, and skips `node_modules/`, `/dist/`, and `/build/` by default while respecting `.gitignore` negations.
+- `onboard` and `instructions sync` refuse to write through symlinked `CLAUDE.md`/`AGENTS.md` files or symlinks leaving the repository.
+- `--refs` and prompt-hook symbol lookups now match case-insensitively (matching ranked search), and prompt-hook `LIKE` queries escape `%`, `_`, and `\`.
+- `task start` no longer steals a trailing repo name when run inside a Git checkout, and matches canonical paths on Windows.
+- `maxTrackedFiles` now counts untracked non-ignored files as well as tracked files and applies on subsequent rebuilds.
+- `verify` stores the unescaped original command text on Windows instead of `cmd.exe` caret-escaped text.
+- `cairn doctor` runs a single bounded `quick_check(1)` with `busy_timeout`, prints progress for large databases, displays Node version, DB size, repo count, PATH, and `hooks.log` in human output, exits non-zero when required setup is missing, and requires `--yes` with `--repair`.
+- CLI commands are split and lazy-loaded so `cairn context` / `search` avoid loading setup, doctor, health, bench, and migration modules; session-start hooks reuse one SQLite connection and share one remaining budget; hook stdin is capped at 1 MiB.
+- Migration v17 adds repo-scoped FTS5 filtering, chunk-level delete/update FTS triggers, case-insensitive reference-site indexing, incremental `auto_vacuum` on new databases, set-based unchanged-file copy during rebuilds, and clean-tree fast-path refresh for large repos.
+- Windows state, config, and temporary SQLite snapshot directories are created with owner-only ACLs (`icacls`), and `doctor` flags overly broad state directory ACLs.
+- `cairn optimize` ignores symlinked Claude transcripts and isolates explicit `--home` runs from `CODEX_HOME`, `XDG_DATA_HOME`, and `OPENCODE_DB`.
+- `bin/cairn.mjs` fails fast on Node older than 24, `cairn <command> --help` prints per-command help, migration warnings appear in `--json` `warnings`, and `CHANGELOG.md` + `SECURITY.md` ship in release tarballs.
 
 ## 0.3.1 (2026-12-25)
 

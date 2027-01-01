@@ -116,7 +116,13 @@ export async function runSetupDoctorCommand(args: string[], compactOutput = fals
       const integrations = await checkIntegrations(home);
       const hooksLog = await readFile(join(paths.state, 'hooks.log'), 'utf8').then((value) => value.trim().slice(-500)).catch(() => '');
       const repoCount = allRepos(db).length;
-      const setupIssues = integrations.filter((item) => item.status === 'conflict' || item.status === 'stale' || (item.status === 'missing' && item.required));
+      const anyInstructionsInstalled = integrations.some((item) => item.id.endsWith('instructions') && item.status === 'installed');
+      const setupIssues = integrations.filter((item) =>
+        item.status === 'conflict' ||
+        item.status === 'stale' ||
+        (item.id === 'claude-code hooks' && item.status === 'missing') ||
+        (!anyInstructionsInstalled && item.id === 'claude-code instructions' && item.status === 'missing'),
+      );
       if (setupIssues.length) warnings.push(`${setupIssues.length} required integration check(s) need attention.`);
       const code = integrity !== 'ok' ? 6 : setupIssues.length ? 4 : 0;
       const data = {

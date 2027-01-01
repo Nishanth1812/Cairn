@@ -3,7 +3,7 @@ import { existsSync, mkdirSync, statSync } from 'node:fs';
 import { rename } from 'node:fs/promises';
 import { join } from 'node:path';
 import { getUserPaths } from '../config/paths.js';
-import { restrictDirectoryToOwnerSync } from '../core/security/windowsAcl.js';
+import { restrictDirectoryToOwnerDetached, restrictDirectoryToOwnerSync } from '../core/security/windowsAcl.js';
 
 // The CLI waits up to 5 s for the write lock (an indexer may hold it). A hook must not: it runs in the middle of a
 // Claude Code turn and degrades to "skip and log" on SQLITE_BUSY instead.
@@ -51,7 +51,10 @@ export function openDatabase(stateDir: string = getUserPaths().state, options: O
   if (path !== ':memory:') {
     const dirExisted = existsSync(stateDir);
     mkdirSync(stateDir, { recursive: true, mode: 0o700 }); // holds code excerpts and queries
-    if (!dirExisted) restrictDirectoryToOwnerSync(stateDir);
+    if (!dirExisted) {
+      if (busyTimeoutMs <= HOOK_BUSY_TIMEOUT_MS) restrictDirectoryToOwnerDetached(stateDir);
+      else restrictDirectoryToOwnerSync(stateDir);
+    }
   }
   const db = new Database(path);
   try {
