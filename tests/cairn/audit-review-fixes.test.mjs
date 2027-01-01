@@ -30,6 +30,7 @@ test('H1: a planted icacls.exe in the working directory is never executed', { sk
     const stateDir = join(home, 'l', 'weft', 'state');
     const acl = spawnSync(join(process.env.SystemRoot, 'System32', 'icacls.exe'), [stateDir], { encoding: 'utf8' });
     assert.equal(acl.status, 0);
+    assert.doesNotMatch(acl.stdout, /\(I\)/, 'real System32 icacls.exe must have stripped inherited ACEs');
     assert.doesNotMatch(acl.stdout, /CodexSandboxUsers|Everyone|BUILTIN\\Users/i, 'real System32 icacls.exe must have restricted the state dir');
   } finally {
     rmSync(work, { recursive: true, force: true, maxRetries: 30, retryDelay: 200 });
@@ -218,4 +219,80 @@ test('health refreshes stale index before counting TODOs', () => {
     const report = JSON.parse(fx.run(['health', '--json']).out).data;
     assert.equal(report.todoCount, 1);
   } finally { fx.cleanup(); }
+});
+
+test('ignored folders with tracked placeholders do not leak untracked siblings or nested files into the index', () => {
+  const fx = cliFixture('tracked-only-ignored-dir', {
+    '.gitignore': 'dist/\nlogs/\n',
+    'src/app.js': 'export const visibleApp = 1;\n',
+    'dist/.gitkeep': '// trackedDistPlaceholder\n',
+    'logs/README.md': '# trackedLogsReadme\n',
+  });
+  try {
+    fx.git('add', '.gitignore', 'src/app.js');
+    fx.git('add', '-f', 'dist/.gitkeep', 'logs/README.md');
+    fx.git('commit', '-q', '-m', 'add tracked placeholders inside ignored folders');
+    writeFileSync(join(fx.repo, 'dist', 'bundle.js'), 'export function leakedDistBundle() { return 1; }\n');
+    mkdirSync(join(fx.repo, 'logs', 'deep'), { recursive: true });
+    writeFileSync(join(fx.repo, 'logs', 'deep', 'dump.js'), 'export function leakedNestedLogDump() { return 2; }\n');
+
+    assert.equal(fx.json(['search', 'trackedDistPlaceholder', '--exact']).data.length, 1);
+    assert.equal(fx.json(['search', 'trackedLogsReadme', '--exact']).data.length, 1);
+    assert.equal(fx.json(['search', 'leakedDistBundle', '--exact']).data.length, 0);
+    assert.equal(fx.json(['search', 'leakedNestedLogDump', '--exact']).data.length, 0);
+  } finally { fx.cleanup(); }
+});
+
+test('health respects maxTrackedFiles and does not stall on never-indexed over-limit repos', () => {
+  const { home, cli, configDir, remove } = isolatedHome('health-max-files');
+  try {
+    const repo = join(home, 'overlimit-health');
+    mkdirSync(repo, { recursive: true });
+    git(repo, 'init', '-q', '-b', 'main');
+    writeFileSync(join(repo, 'a.js'), 'export const a = 1;\n');
+    writeFileSync(join(repo, 'b.js'), 'export const b = 2;\n');
+    assert.equal(cli(['init']).status, 0);
+    assert.equal(cli(['hook', 'maintenance']).status, 0);
+    assert.equal(cli(['repos', 'register', repo]).status, 0);
+    assert.equal(cli(['index'], { cwd: repo }).status, 0);
+
+    mkdirSync(configDir, { recursive: true });
+    writeFileSync(join(configDir, 'config.json'), JSON.stringify({ version: 1, autoOnboard: true, maxTrackedFiles: 3 }));
+    writeFileSync(join(repo, 'c.js'), 'export const c = 3;\n');
+    writeFileSync(join(repo, 'd.js'), 'export function overLimitHealthNeedle() { return 4; }\n');
+
+    const health1 = cli(['health', '--json'], { cwd: repo });
+    assert.ok(health1.status === 0 || health1.status === 4, health1.stderr);
+    const searchAfterHealth = JSON.parse(cli(['search', 'overLimitHealthNeedle', '--exact', '--json'], { cwd: repo }).stdout);
+    assert.equal(searchAfterHealth.data.length, 0, 'health must not index files past maxTrackedFiles');
+
+    // Never-indexed over-limit registered repo must not stall waiting out the 10s background index budget.
+    const repo2 = join(home, 'never-indexed-overlimit');
+    mkdirSync(repo2, { recursive: true });
+    git(repo2, 'init', '-q', '-b', 'main');
+    for (let i = 0; i < 6; i++) writeFileSync(join(repo2, `f${i}.js`), `// TODO: item ${i}\nexport const f${i} = ${i};\n`);
+    git(repo2, 'add', '-A');
+    git(repo2, 'commit', '-q', '-m', 'init');
+    assert.equal(cli(['repos', 'register', repo2]).status, 0);
+    const started = Date.now();
+    const res = cli(['health', '--json'], { cwd: repo2 });
+    const elapsedMs = Date.now() - started;
+    assert.ok(res.status === 0 || res.status === 4, res.stderr);
+    assert.equal(JSON.parse(res.stdout).data.todoCount, 6);
+    assert.ok(elapsedMs < 6000, `health on never-indexed over-limit repo took ${elapsedMs}ms (must not wait out 10s index budget)`);
+  } finally { remove(); }
+});
+
+test('doctor accepts CRLF line endings inside current instruction files', () => {
+  const { home, cli, remove } = isolatedHome('crlf-instructions');
+  try {
+    assert.equal(cli(['init']).status, 0);
+    assert.equal(cli(['setup', '--harness', 'claude-code']).status, 0);
+    const claudeMd = join(home, '.claude', 'CLAUDE.md');
+    writeFileSync(claudeMd, readFileSync(claudeMd, 'utf8').replace(/\r?\n/g, '\r\n'));
+    const doc = cli(['doctor', '--json']);
+    assert.equal(doc.status, 0, doc.stdout + doc.stderr);
+    const parsed = JSON.parse(doc.stdout);
+    assert.equal(parsed.data.integrations.find((i) => i.id === 'claude-code instructions').status, 'installed');
+  } finally { remove(); }
 });

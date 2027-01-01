@@ -1,6 +1,7 @@
 import { readFile } from 'node:fs/promises';
 import { join } from 'node:path';
 import type Database from 'better-sqlite3';
+import { loadConfig } from '../config/manager.js';
 import { getUnmergedBranches, getWorkingTreeStatus, runGit } from '../core/gitstate/gitRunner.js';
 import { refreshIndex } from '../indexer/refresh.js';
 import { walkRepository } from '../indexer/walker.js';
@@ -45,7 +46,11 @@ function indexedTodoCount(db: Database.Database, repoId: string): number | null 
 
 export async function checkRepoHealth(repoRoot: string, db?: Database.Database, repoId?: string): Promise<HealthReport> {
   if (db && repoId) {
-    try { await refreshIndex(db, repoId, repoRoot, { reindex: true }); } catch { /* fall back to disk walk if index is busy */ }
+    const state = db.prepare('SELECT active_generation AS generation FROM repo_index_state WHERE repo_id = ?').get(repoId) as { generation: number | null } | undefined;
+    if (state?.generation != null) {
+      const { maxTrackedFiles } = await loadConfig();
+      try { await refreshIndex(db, repoId, repoRoot, { reindex: true, maxFiles: maxTrackedFiles }); } catch { /* fall back to existing index or disk walk if busy */ }
+    }
   }
   const indexedTodos = db && repoId ? indexedTodoCount(db, repoId) : null;
   const [unmergedBranches, workingTree, files] = await Promise.all([

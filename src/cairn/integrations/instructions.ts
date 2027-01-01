@@ -94,6 +94,6 @@ export async function checkInstructions(targetPath: string, expectedContent: str
     return { matches: false, diff: error.message, damaged: true };
   }
   const currentBlock = found ? actual.slice(found.start, found.end) : '';
-  if (currentBlock === expectedBlock) return { matches: true };
+  if (currentBlock.replace(/\r\n/g, '\n') === expectedBlock.replace(/\r\n/g, '\n')) return { matches: true };
   return { matches: false, ...(found ? { stale: true } : {}), diff: `Expected:\n${expectedBlock}\nActual:\n${currentBlock || '(missing)'}` };
 }

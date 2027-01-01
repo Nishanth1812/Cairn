@@ -70,32 +70,58 @@ export function mergeHookDecisions(existingDecisions: string[], detailsJson: str
   return [...existingDecisions.filter((decision) => !isHookSnapshotDecision(decision)), detailsJson];
 }
 
+function insertMergedCheckpoint(db: Database.Database, input: CheckpointInput, previousRow: { payloadJson: string; revision: string | null } | undefined): Checkpoint {
+  const existing = previousRow ? JSON.parse(previousRow.payloadJson) as Partial<Checkpoint> : undefined;
+  const merged = {
+    taskId: input.taskId,
+    workingTreeFingerprint: input.workingTreeFingerprint,
+    objective: input.objective ?? existing?.objective ?? '',
+    status: input.status ?? existing?.status ?? 'active',
+    findings: input.findings ?? existing?.findings ?? [],
+    decisions: input.decisions ?? existing?.decisions ?? [],
+    verification: input.verification ?? existing?.verification ?? [],
+    nextAction: input.nextAction ?? existing?.nextAction ?? '',
+    ...(input.revision !== undefined ? { revision: input.revision } : existing?.revision !== undefined ? { revision: existing.revision } : previousRow?.revision ? { revision: previousRow.revision } : {}),
+    ...(input.importedNotePayload !== undefined ? { importedNotePayload: input.importedNotePayload } : existing?.importedNotePayload !== undefined ? { importedNotePayload: existing.importedNotePayload } : {}),
+    verificationRecords: [...(input.verificationRecords ?? existing?.verificationRecords ?? [])].slice(-5),
+  };
+  const payload = redactDeep(merged);
+  const checkpoint: Checkpoint = { ...payload, id: randomUUID(), schemaVersion: 1, createdAt: now() };
+  db.prepare(`INSERT INTO checkpoints (id, task_id, schema_version, revision, working_tree_fingerprint, payload_json, created_at)
+    VALUES (?, ?, ?, ?, ?, ?, ?)`).run(
+    checkpoint.id, checkpoint.taskId, checkpoint.schemaVersion, checkpoint.revision ?? null,
+    checkpoint.workingTreeFingerprint, JSON.stringify(payload), checkpoint.createdAt,
+  );
+  db.prepare('UPDATE tasks SET status = ?, updated_at = ? WHERE id = ?').run(payload.status, checkpoint.createdAt, input.taskId);
+  return checkpoint;
+}
+
 export function saveCheckpoint(db: Database.Database, input: CheckpointInput): Checkpoint {
   return db.transaction(() => {
     const previousRow = db.prepare('SELECT payload_json AS payloadJson, revision FROM checkpoints WHERE task_id = ? ORDER BY created_at DESC, rowid DESC LIMIT 1').get(input.taskId) as { payloadJson: string; revision: string | null } | undefined;
+    return insertMergedCheckpoint(db, input, previousRow);
+  }).immediate();
+}
+
+/** Atomically checks deduplication and merges a hook working-tree snapshot into the latest checkpoint inside one write transaction. */
+export function saveHookCheckpoint(db: Database.Database, input: {
+  taskId: string;
+  workingTreeFingerprint: string;
+  revision: string;
+  hookDecision: string;
+}): Checkpoint | null {
+  return db.transaction(() => {
+    const previousRow = db.prepare('SELECT working_tree_fingerprint AS fingerprint, revision, payload_json AS payloadJson FROM checkpoints WHERE task_id = ? ORDER BY created_at DESC, rowid DESC LIMIT 1').get(input.taskId) as { fingerprint: string; revision: string | null; payloadJson: string } | undefined;
+    if (previousRow?.fingerprint === input.workingTreeFingerprint && previousRow.revision === input.revision) return null;
     const existing = previousRow ? JSON.parse(previousRow.payloadJson) as Partial<Checkpoint> : undefined;
-    const merged = {
+    const latest = existing?.verificationRecords?.at(-1);
+    return insertMergedCheckpoint(db, {
       taskId: input.taskId,
       workingTreeFingerprint: input.workingTreeFingerprint,
-      objective: input.objective ?? existing?.objective ?? '',
-      status: input.status ?? existing?.status ?? 'active',
-      findings: input.findings ?? existing?.findings ?? [],
-      decisions: input.decisions ?? existing?.decisions ?? [],
-      verification: input.verification ?? existing?.verification ?? [],
-      nextAction: input.nextAction ?? existing?.nextAction ?? '',
-      ...(input.revision !== undefined ? { revision: input.revision } : existing?.revision !== undefined ? { revision: existing.revision } : previousRow?.revision ? { revision: previousRow.revision } : {}),
-      ...(input.importedNotePayload !== undefined ? { importedNotePayload: input.importedNotePayload } : existing?.importedNotePayload !== undefined ? { importedNotePayload: existing.importedNotePayload } : {}),
-      verificationRecords: [...(input.verificationRecords ?? existing?.verificationRecords ?? [])].slice(-5),
-    };
-    const payload = redactDeep(merged);
-    const checkpoint: Checkpoint = { ...payload, id: randomUUID(), schemaVersion: 1, createdAt: now() };
-    db.prepare(`INSERT INTO checkpoints (id, task_id, schema_version, revision, working_tree_fingerprint, payload_json, created_at)
-      VALUES (?, ?, ?, ?, ?, ?, ?)`).run(
-      checkpoint.id, checkpoint.taskId, checkpoint.schemaVersion, checkpoint.revision ?? null,
-      checkpoint.workingTreeFingerprint, JSON.stringify(payload), checkpoint.createdAt,
-    );
-    db.prepare('UPDATE tasks SET status = ?, updated_at = ? WHERE id = ?').run(payload.status, checkpoint.createdAt, input.taskId);
-    return checkpoint;
+      revision: input.revision,
+      decisions: mergeHookDecisions(existing?.decisions ?? [], input.hookDecision),
+      ...(latest ? { verification: [{ command: latest.command, result: latest.exitCode === 0 ? 'passed' : `failed (exit ${latest.exitCode})`, at: latest.ranAt }] } : {}),
+    }, previousRow);
   }).immediate();
 }
 

@@ -125,20 +125,47 @@ async function readIgnoreLines(filePath: string, allowSymlink = false): Promise<
   }
 }
 
-/** Resolves `.git/info/exclude` for ordinary checkouts and git worktrees/submodules without spawning git. */
-export async function gitInfoExcludePath(repoRoot: string): Promise<string | null> {
+/** Resolves the git common directory (`.git` or worktree commondir) without spawning git. */
+async function gitCommonDir(repoRoot: string): Promise<string | null> {
   const dotGit = join(repoRoot, '.git');
   const info = await lstat(dotGit).catch(() => null);
   if (!info) return null;
-  if (info.isDirectory()) return join(dotGit, 'info', 'exclude');
+  if (info.isDirectory()) return dotGit;
   if (!info.isFile()) return null;
   const text = await readFile(dotGit, 'utf8').catch(() => '');
   const match = /^gitdir:\s*(.+)$/m.exec(text);
   if (!match?.[1]) return null;
   const gitDir = resolve(repoRoot, match[1].trim());
   const common = await readFile(join(gitDir, 'commondir'), 'utf8').catch(() => '');
-  const commonDir = common.trim() ? resolve(gitDir, common.trim()) : gitDir;
-  return join(commonDir, 'info', 'exclude');
+  return common.trim() ? resolve(gitDir, common.trim()) : gitDir;
+}
+
+/** Resolves `.git/info/exclude` for ordinary checkouts and git worktrees/submodules without spawning git. */
+export async function gitInfoExcludePath(repoRoot: string): Promise<string | null> {
+  const commonDir = await gitCommonDir(repoRoot);
+  return commonDir ? join(commonDir, 'info', 'exclude') : null;
+}
+
+export function defaultGlobalIgnorePath(): string {
+  const home = process.env.HOME || process.env.USERPROFILE || homedir();
+  const xdgConfig = process.env.XDG_CONFIG_HOME;
+  return xdgConfig ? join(xdgConfig, 'git', 'ignore') : join(home, '.config', 'git', 'ignore');
+}
+
+/** Git config files whose modification could change `core.excludesFile`, resolved without spawning git. */
+export async function gitConfigFiles(repoRoot: string): Promise<string[]> {
+  const files: string[] = [];
+  const commonDir = await gitCommonDir(repoRoot);
+  if (commonDir) files.push(join(commonDir, 'config'));
+  if (process.env.GIT_CONFIG_GLOBAL) {
+    files.push(process.env.GIT_CONFIG_GLOBAL);
+  } else {
+    const home = process.env.HOME || process.env.USERPROFILE || homedir();
+    const xdgConfig = process.env.XDG_CONFIG_HOME;
+    files.push(join(home, '.gitconfig'));
+    files.push(xdgConfig ? join(xdgConfig, 'git', 'config') : join(home, '.config', 'git', 'config'));
+  }
+  return files;
 }
 
 export async function globalExcludesPath(repoRoot: string): Promise<string | null> {
@@ -148,16 +175,16 @@ export async function globalExcludesPath(repoRoot: string): Promise<string | nul
     if (!configured) return null;
     return isAbsolute(configured) ? configured : resolve(repoRoot, configured);
   }
-  const home = process.env.HOME || process.env.USERPROFILE || homedir();
-  const xdgConfig = process.env.XDG_CONFIG_HOME;
-  return xdgConfig ? join(xdgConfig, 'git', 'ignore') : join(home, '.config', 'git', 'ignore');
+  return defaultGlobalIgnorePath();
 }
 
-async function trackedGitPaths(repoRoot: string): Promise<{ files: Set<string>; dirs: Set<string> }> {
+async function trackedGitPaths(repoRoot: string): Promise<{ files: Set<string>; dirs: Set<string>; failed: boolean }> {
   const files = new Set<string>();
   const dirs = new Set<string>();
-  const result = await runGit(repoRoot, ['ls-files', '-z'], { timeoutMs: 3000, maxBufferBytes: 64 * 1024 * 1024 }).catch(() => null);
-  if (!result || result.exitCode !== 0 || !result.stdout) return { files, dirs };
+  if (!(await gitCommonDir(repoRoot))) return { files, dirs, failed: false };
+  const result = await runGit(repoRoot, ['ls-files', '-z'], { timeoutMs: 15_000, maxBufferBytes: 64 * 1024 * 1024 }).catch(() => null);
+  if (!result || result.exitCode !== 0) return { files, dirs, failed: true };
+  if (!result.stdout) return { files, dirs, failed: false };
   for (const raw of result.stdout.split('\0')) {
     if (!raw) continue;
     const normalized = raw.replace(/\\/g, '/');
@@ -168,16 +195,29 @@ async function trackedGitPaths(repoRoot: string): Promise<{ files: Set<string>; 
       slash = normalized.indexOf('/', slash + 1);
     }
   }
-  return { files, dirs };
+  return { files, dirs, failed: false };
 }
 
 /**
  * Walk the repository. Returns every indexable file; files skipped on purpose come back with `skipped` set.
  * `onWarning` counts genuine I/O failures only: a failed warning blocks the fast paths, so skips must never count.
  */
-export async function walkRepository(repoRoot: string, previous: Map<string, PreviousFile> = new Map(), onWarning: () => void = () => undefined, onDirectory?: (snapshot: DirectorySnapshot) => void): Promise<CandidateFile[]> {
+export async function walkRepository(repoRoot: string, previous: Map<string, PreviousFile> = new Map(), onWarning: () => void = () => undefined, onDirectory?: (snapshot: DirectorySnapshot) => void, onGlobalExclude?: (path: string | null) => void): Promise<CandidateFile[]> {
   const root = resolve(repoRoot);
   const [globalExclude, infoExclude, tracked] = await Promise.all([globalExcludesPath(root), gitInfoExcludePath(root), trackedGitPaths(root)]);
+  onGlobalExclude?.(globalExclude);
+  // If `git ls-files` failed in a git repo (timeout/lock), warn and preserve previously indexed paths inside ignored folders.
+  const previousDirs = new Set<string>();
+  if (tracked.failed) {
+    onWarning();
+    for (const prevPath of previous.keys()) {
+      let slash = prevPath.indexOf('/');
+      while (slash !== -1) {
+        previousDirs.add(prevPath.slice(0, slash));
+        slash = prevPath.indexOf('/', slash + 1);
+      }
+    }
+  }
   const [globalLines, infoLines] = await Promise.all([
     globalExclude ? readIgnoreLines(globalExclude, true) : Promise.resolve([]),
     infoExclude ? readIgnoreLines(infoExclude, false) : Promise.resolve([]),
@@ -188,7 +228,7 @@ export async function walkRepository(repoRoot: string, previous: Map<string, Pre
     ...compileRules(infoLines, ''),
   ];
   const paths: Array<{ absolute: string; path: string }> = [];
-  const visit = async (directory: string, inheritedRules: IgnoreRule[] = []): Promise<void> => {
+  const visit = async (directory: string, inheritedRules: IgnoreRule[] = [], trackedOnly = false): Promise<void> => {
     const ignoreFile = join(directory, '.gitignore');
     const metadata = onDirectory ? await Promise.all([stat(directory).catch(() => null), lstat(ignoreFile).then((info) => info.isFile() ? info : null, () => null)]) : undefined;
     const localLines = await readIgnoreLines(ignoreFile, false);
@@ -197,22 +237,24 @@ export async function walkRepository(repoRoot: string, previous: Map<string, Pre
     try { entries = await readdir(directory, { withFileTypes: true }); } catch { onWarning(); return; }
     if (onDirectory && metadata) onDirectory({ path: relative(root, directory).split(sep).join('/') || '.', mtimeMs: metadata[0] ? Math.round(metadata[0].mtimeMs) : null, ignoreMtimeMs: metadata[1] ? Math.round(metadata[1].mtimeMs) : null, ignoreSize: metadata[1]?.size ?? null });
     entries.sort((a, b) => a.name.localeCompare(b.name));
-    const subdirs: string[] = [];
+    const subdirs: Array<{ absolute: string; trackedOnly: boolean }> = [];
     for (const entry of entries) {
       const absolute = join(directory, entry.name);
       const path = relative(root, absolute).split(sep).join('/');
       if (shouldExcludePath(path) || entry.name === '.gitignore') continue;
       if (entry.isDirectory()) {
-        // Git ignore/exclude rules never hide tracked files or directories containing tracked files (M3).
-        if (ignored(path, rules, true) && !tracked.dirs.has(path)) continue;
-        subdirs.push(absolute); continue;
+        // Git ignore/exclude rules never hide tracked files, but once inside an ignored folder only tracked files remain visible.
+        const hidden = trackedOnly || ignored(path, rules, true);
+        if (hidden && !tracked.dirs.has(path) && !(tracked.failed && previousDirs.has(path))) continue;
+        subdirs.push({ absolute, trackedOnly: hidden }); continue;
       }
       if (!entry.isFile()) continue;
       if (isExcludedArtifact(entry.name)) continue;
-      if (!tracked.files.has(path) && ignored(path, rules)) continue;
+      const isTracked = tracked.files.has(path) || (tracked.failed && previous.has(path));
+      if (!isTracked && (trackedOnly || ignored(path, rules))) continue;
       paths.push({ absolute, path });
     }
-    if (subdirs.length) await mapLimited(subdirs, 8, (subdir) => visit(subdir, rules));
+    if (subdirs.length) await mapLimited(subdirs, 8, (subdir) => visit(subdir.absolute, rules, subdir.trackedOnly));
   };
   await visit(root, baseRules);
   paths.sort((a, b) => a.path.localeCompare(b.path));

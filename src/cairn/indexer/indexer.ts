@@ -37,6 +37,11 @@ function saveDirectories(db: Database.Database, generationId: number, directorie
   for (const directory of directories) insert.run(generationId, directory.path, directory.mtimeMs, directory.ignoreMtimeMs, directory.ignoreSize);
 }
 
+function saveGlobalExcludeMeta(db: Database.Database, repoId: string, globalExclude: string | null): void {
+  db.prepare(`UPDATE repositories SET config_json = json_set(COALESCE(config_json, '{}'), '$.globalExcludePath', ?, '$.globalExcludeEnv', ?) WHERE id = ?`)
+    .run(globalExclude, process.env.GIT_CONFIG_GLOBAL ?? '', repoId);
+}
+
 export async function indexRepository(
   db: Database.Database, repoId: string, repoRoot: string, options: { force?: boolean; maxFiles?: number } = {},
 ): Promise<IndexSummary> {
@@ -154,7 +159,8 @@ export async function indexRepositoryLocked(
   const previous = new Map<string, PreviousFile>(previousRows.map((file) => [file.path, { mtimeMs: file.mtime_ms, sizeBytes: file.size_bytes, hash: file.content_hash }]));
   let warnings = 0;
   const directories: DirectorySnapshot[] = [];
-  const candidates = await walkRepository(repoRoot, options.force || state?.schema_version !== INDEX_SCHEMA_VERSION ? new Map() : previous, () => { warnings++; }, directory => directories.push(directory));
+  let globalExclude: string | null = null;
+  const candidates = await walkRepository(repoRoot, options.force || state?.schema_version !== INDEX_SCHEMA_VERSION ? new Map() : previous, () => { warnings++; }, directory => directories.push(directory), (path) => { globalExclude = path; });
   if (options.maxFiles !== undefined && candidates.length > options.maxFiles) {
     const note = `Index skipped: repository has more than ${options.maxFiles} tracked files (limit ${options.maxFiles}).`;
     db.prepare('UPDATE repositories SET config_json = json_set(config_json, \'$.weftOnboardingNote\', ?) WHERE id = ?').run(note, repoId);
@@ -169,6 +175,7 @@ export async function indexRepositoryLocked(
       // Refresh compares directory mtimes against completed_at; stamping it here stops a no-change index from looking stale forever.
       if (!warnings) db.transaction(() => {
         saveDirectories(db, activeId, directories);
+        saveGlobalExcludeMeta(db, repoId, globalExclude);
         db.prepare('UPDATE index_generations SET completed_at = ? WHERE id = ?').run(new Date().toISOString(), activeId);
       }).immediate();
       const counts = db.prepare('SELECT (SELECT COUNT(*) FROM files WHERE generation_id = ?) files, (SELECT COUNT(*) FROM symbols s JOIN files f ON f.id = s.file_id WHERE f.generation_id = ?) symbols, (SELECT COUNT(*) FROM chunks c JOIN files f ON f.id = c.file_id WHERE f.generation_id = ?) chunks').get(activeId, activeId, activeId) as { files: number; symbols: number; chunks: number };
@@ -182,6 +189,7 @@ export async function indexRepositoryLocked(
         db.transaction(() => {
           applyIndexChanges(db, repoId, activeId, changed.map(file => ({ path: file.path, file, oldId: previousByPath.get(file.path)?.id })), removed.map(file => file.id), now);
           saveDirectories(db, activeId, directories);
+          saveGlobalExcludeMeta(db, repoId, globalExclude);
           db.prepare('UPDATE index_generations SET fingerprint = ?, completed_at = ? WHERE id = ?').run(fingerprint, new Date().toISOString(), activeId);
         }).immediate();
         const counts = db.prepare('SELECT (SELECT COUNT(*) FROM files WHERE generation_id = ?) files, (SELECT COUNT(*) FROM symbols s JOIN files f ON f.id = s.file_id WHERE f.generation_id = ?) symbols, (SELECT COUNT(*) FROM chunks c JOIN files f ON f.id = c.file_id WHERE f.generation_id = ?) chunks').get(activeId, activeId, activeId) as { files: number; symbols: number; chunks: number };
@@ -292,6 +300,7 @@ export async function indexRepositoryLocked(
       populateReferenceSites(db, buildingId);
       db.prepare('UPDATE index_generations SET status = \'ready\', completed_at = ? WHERE id = ?').run(new Date().toISOString(), buildingId);
       db.prepare('INSERT INTO repo_index_state (repo_id, active_generation, schema_version, updated_at, git_head, git_clean) VALUES (?, ?, ?, ?, ?, ?) ON CONFLICT(repo_id) DO UPDATE SET active_generation = excluded.active_generation, schema_version = excluded.schema_version, updated_at = excluded.updated_at, git_head = excluded.git_head, git_clean = excluded.git_clean').run(repoId, buildingId, INDEX_SCHEMA_VERSION, new Date().toISOString(), gitHead, gitClean);
+      saveGlobalExcludeMeta(db, repoId, globalExclude);
       db.prepare('DELETE FROM index_generations WHERE repo_id = ? AND id != ?').run(repoId, buildingId);
       return buildingId;
     }).immediate();

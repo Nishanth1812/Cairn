@@ -5,7 +5,7 @@ import { existsSync, lstatSync, readFileSync, rmSync, statSync, writeFileSync } 
 import { basename, dirname, join, resolve } from 'node:path';
 import { applyIndexChanges, backgroundLockPath, clearDeadBackgroundLock, FileLimitExceeded, indexLockPath, INDEX_SCHEMA_VERSION, indexRepository, indexRepositoryLocked, indexWaitBudgetMs, IndexingInProgress, withIndexLock } from './indexer.js';
 import { getHeadCommit, getWorkingTreeStatus } from '../core/gitstate/gitRunner.js';
-import { gitInfoExcludePath, globalExcludesPath, MAX_CONCURRENT_READS, mapLimited, readCandidate } from './walker.js';
+import { defaultGlobalIgnorePath, gitConfigFiles, gitInfoExcludePath, globalExcludesPath, MAX_CONCURRENT_READS, mapLimited, readCandidate } from './walker.js';
 import type { Stats } from 'node:fs';
 
 const PATCH_LIMIT = 200;
@@ -139,11 +139,32 @@ async function refreshIndexLocked(db: Database.Database, repoId: string, root: s
       const completed = (db.prepare('SELECT completed_at AS completedAt FROM index_generations WHERE id = ?').get(generation) as { completedAt: string | null } | undefined)?.completedAt;
       const completedMs = completed ? Date.parse(completed) : NaN;
       if (Number.isFinite(completedMs)) {
-        const [infoExclude, globalExclude] = await Promise.all([gitInfoExcludePath(root), globalExcludesPath(root)]);
-        for (const excludePath of [infoExclude, globalExclude]) {
-          if (!excludePath) continue;
+        // Avoid spawning `git config` on warm lookups: stat `.git/info/exclude`, cached global exclude, default global ignore,
+        // and git config files directly; only re-run `git config` if a config file changed or no path was recorded yet.
+        const [infoExclude, configFiles] = await Promise.all([gitInfoExcludePath(root), gitConfigFiles(root)]);
+        const meta = db.prepare(`SELECT json_type(config_json, '$.globalExcludePath') AS hasPath, json_extract(config_json, '$.globalExcludePath') AS globalPath, json_extract(config_json, '$.globalExcludeEnv') AS globalEnv FROM repositories WHERE id = ?`).get(repoId) as { hasPath: string | null; globalPath: string | null; globalEnv: string | null } | undefined;
+        const currentEnv = process.env.GIT_CONFIG_GLOBAL ?? '';
+        const candidates = new Set<string>();
+        if (infoExclude) candidates.add(infoExclude);
+        if (meta?.globalPath) candidates.add(meta.globalPath);
+        candidates.add(defaultGlobalIgnorePath());
+        for (const excludePath of candidates) {
           const excludeInfo = statOrNull(excludePath);
           if (excludeInfo && excludeInfo.mtimeMs > completedMs) { structural = true; break; }
+        }
+        if (!structural) {
+          const configTouched = !meta?.hasPath || (meta.globalEnv ?? '') !== currentEnv || configFiles.some((file) => {
+            const info = statOrNull(file);
+            return Boolean(info && info.mtimeMs > completedMs);
+          });
+          if (configTouched) {
+            const resolved = await globalExcludesPath(root);
+            if ((meta?.hasPath && resolved !== meta.globalPath) || (resolved && (statOrNull(resolved)?.mtimeMs ?? 0) > completedMs)) {
+              structural = true;
+            } else {
+              db.prepare(`UPDATE repositories SET config_json = json_set(COALESCE(config_json, '{}'), '$.globalExcludePath', ?, '$.globalExcludeEnv', ?) WHERE id = ?`).run(resolved, currentEnv, repoId);
+            }
+          }
         }
       }
     }
@@ -199,7 +220,6 @@ async function refreshIndexLocked(db: Database.Database, repoId: string, root: s
   db.transaction(() => {
     applyIndexChanges(db, repoId, generation, readable.map(({ row, file }) => ({ path: row.path, file, oldId: row.id })), gone, now);
     db.prepare('UPDATE index_generations SET fingerprint = ? WHERE id = ?').run(`patched:${randomUUID()}`, generation);
-    db.prepare('UPDATE repo_index_state SET git_clean = 0 WHERE repo_id = ?').run(repoId);
   }).immediate();
   return 'patched';
 }
