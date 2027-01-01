@@ -1,6 +1,6 @@
 {
   "name": "@nishanth1812/cairn",
-  "version": "0.3.1",
+  "version": "0.4.0",
   "description": "Cairn: local code index (Context) and read-only session audit (Optimize) for AI coding agents.",
   "type": "module",
   "repository": {

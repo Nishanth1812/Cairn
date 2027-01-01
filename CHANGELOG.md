@@ -1,8 +1,8 @@
 # Changelog
 
-## Unreleased
+## 0.4.0 (2027-01-01)
 
-The first lookup after upgrading indexes each repository once more.
+The first run after upgrading migrates the state database (schema v17) and indexes each repository once more.
 
 ### Performance
 - A patch after an edit recomputes only the files the change can reach, instead of every file that mentions any name in a changed file. On a 2,407-file repository, the lookup after one edited file went from 20.9 s of CPU time to 0.9 s, and after five from 12.0 s to 1.0 s. The gain depends on the files: an edit to one that few others mention was already fast and gains little.
