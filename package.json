@@ -1,7 +1,7 @@
 {
   "name": "@nishanth1812/cairn",
-  "version": "0.3.1",
-  "description": "Cairn Context: a local code index for AI coding agents.",
+  "version": "0.4.0",
+  "description": "Cairn: local code index (Context) and read-only session audit (Optimize) for AI coding agents.",
   "type": "module",
   "repository": {
     "type": "git",
@@ -14,13 +14,12 @@
   "bin": {
     "cairn": "./bin/cairn.mjs"
   },
-  "publishConfig": {
-    "access": "public"
-  },
   "files": [
     "bin",
     "dist",
     "docs/optimize.md",
+    "CHANGELOG.md",
+    "SECURITY.md",
     "LICENSE"
   ],
   "scripts": {
@@ -28,7 +27,7 @@
     "build": "tsc --noEmit && rolldown -c",
     "postbuild": "node tools/swap-dist.mjs",
     "typecheck": "tsc --noEmit",
-    "lint": "eslint src/cairn",
+    "lint": "eslint src/cairn bin",
     "test": "node --test --test-concurrency=4 \"tests/cairn/*.test.mjs\"",
     "check": "npm run lint && npm run typecheck && npm run build && npm test",
     "prepublishOnly": "npm run check"

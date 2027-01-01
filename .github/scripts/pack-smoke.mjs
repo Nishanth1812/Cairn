@@ -26,7 +26,7 @@ try {
   const npm = process.platform === 'win32' ? 'npm.cmd' : 'npm';
   const dryRun = JSON.parse(run(npm, ['pack', '--dry-run', '--json'], { quiet: true }));
   const files = dryRun[0].files.map(({ path }) => path);
-  const required = ['LICENSE', 'README.md', 'docs/optimize.md', 'bin/cairn.mjs', 'dist/context.js', 'dist/optimize.js'];
+  const required = ['LICENSE', 'README.md', 'CHANGELOG.md', 'SECURITY.md', 'docs/optimize.md', 'bin/cairn.mjs', 'dist/context.js', 'dist/optimize.js'];
   const forbidden = files.filter((path) => /^(?:\.claude\/|\.mcp\.json$|tests\/|\.env(?:\.|$))/.test(path));
   if (required.some((path) => !files.includes(path)) || forbidden.length) throw new Error(`Unexpected npm pack contents: missing ${required.filter((path) => !files.includes(path)).join(', ')}; forbidden ${forbidden.join(', ')}`);
   process.stdout.write(`Dry-run package contents: ${files.length} files; required files present; no local harness config, tests, or env files.\n`);
@@ -42,7 +42,8 @@ try {
   invoke(['--version']);
   invoke(['--help']);
   invoke(['init']);
-  invoke(['doctor']);
+  const preSetupDoctor = spawnSync(bin, ['context', 'doctor'], { cwd: temp, env, encoding: 'utf8', shell: process.platform === 'win32' });
+  if (preSetupDoctor.status !== 4) throw new Error(`Expected pre-setup doctor exit 4, got ${preSetupDoctor.status}: ${preSetupDoctor.stdout}${preSetupDoctor.stderr}`);
 
   const coverage = invokeOptimize(['coverage', '--json', '--home', home]);
   if (coverage.status !== 0) throw new Error(`Packaged optimize coverage failed: ${coverage.stderr}`);
@@ -56,6 +57,7 @@ try {
   const instructions = [join(home, '.claude', 'CLAUDE.md'), join(home, '.codex', 'AGENTS.md'), join(home, '.config', 'opencode', 'AGENTS.md')];
   await Promise.all(instructions.map((path) => writeFile(path, 'Existing instructions\n')));
   invoke(['setup']);
+  invoke(['doctor']);
   for (const path of instructions) {
     const text = await readFile(path, 'utf8');
     if (!text.includes('Existing instructions') || !text.includes('<!-- BEGIN WEFT MANAGED BLOCK -->')) throw new Error(`Setup did not preserve and add instructions in ${path}`);

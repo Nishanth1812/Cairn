@@ -14,7 +14,20 @@ const SAMPLE_CHARS = 4000;
 export function estimateTokens(text: string): number {
   if (!text) return 0;
   const sample = text.length > SAMPLE_CHARS ? text.slice(0, SAMPLE_CHARS) : text;
-  const symbols = sample.replace(/[\p{L}\p{N}\s]/gu, '').length;
+  const symbols = countSymbols(sample);
   const codeLike = symbols / sample.length >= CODE_DENSITY;
   return Math.ceil(text.length / (codeLike ? CODE_CHARS_PER_TOKEN : PROSE_CHARS_PER_TOKEN));
+}
+
+/** Characters that are not letters, digits or whitespace. Indexing calls this often, and source is nearly all ASCII. */
+function countSymbols(sample: string): number {
+  let count = 0;
+  for (let i = 0; i < sample.length; i++) {
+    const code = sample.charCodeAt(i);
+    // Only the Unicode classes know a non-ASCII letter from a symbol.
+    if (code > 0x7f) return sample.replace(/[\p{L}\p{N}\s]/gu, '').length;
+    const letter = (code | 0x20) >= 0x61 && (code | 0x20) <= 0x7a, digit = code >= 0x30 && code <= 0x39, space = code === 0x20 || (code >= 0x09 && code <= 0x0d);
+    if (!letter && !digit && !space) count++;
+  }
+  return count;
 }

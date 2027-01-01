@@ -30,14 +30,17 @@ export interface HostInventory {
 function claudeInstalled(home: string): boolean {
   return existsSync(join(home, '.claude', 'projects')) || existsSync(join(home, '.claude', 'settings.json'));
 }
-function codexInstalled(home: string): boolean {
-  return existsSync(codexHome(home));
+function codexInstalled(home: string, ignoreEnv: boolean): boolean {
+  return existsSync(codexHome(home, { ignoreEnv }));
 }
-function opencodeInstalled(home: string): boolean {
-  return [join(home, '.config', 'opencode'), opencodeDataRoot({ home }), opencodeDatabasePath({ home })].some((path) => existsSync(path));
+function opencodeInstalled(home: string, ignoreEnv: boolean): boolean {
+  const opts = { home, ...(ignoreEnv ? { env: {} } : {}) };
+  return [join(home, '.config', 'opencode'), opencodeDataRoot(opts), opencodeDatabasePath(opts)].some((path) => existsSync(path));
 }
 
-export function hostCoverage(home: string): HostInventory[] {
+export function hostCoverage(home: string, options: { ignoreEnv?: boolean } = {}): HostInventory[] {
+  const ignoreEnv = options.ignoreEnv === true;
+  const ocOpts = { home, ...(ignoreEnv ? { env: {} } : {}) };
   return [
     {
       id: 'claude-code',
@@ -63,8 +66,8 @@ export function hostCoverage(home: string): HostInventory[] {
       label: 'Codex',
       appType: 'local CLI writing sessions on this machine',
       orchestration: 'local session logs; usage limits are cloud-side and not exposed locally by this reader',
-      dataRoot: codexHome(home),
-      installed: codexInstalled(home),
+      dataRoot: codexHome(home, { ignoreEnv }),
+      installed: codexInstalled(home, ignoreEnv),
       detection: 'checks for ~/.codex (CODEX_HOME overrides the data root)',
       reader: 'implemented',
       categories: {
@@ -82,8 +85,8 @@ export function hostCoverage(home: string): HostInventory[] {
       label: 'OpenCode',
       appType: 'local open-source assistant with configurable providers',
       orchestration: 'local storage plus provider-remote model calls; provider behavior varies per configuration',
-      dataRoot: opencodeDataRoot({ home }),
-      installed: opencodeInstalled(home),
+      dataRoot: opencodeDataRoot(ocOpts),
+      installed: opencodeInstalled(home, ignoreEnv),
       detection: 'checks for ~/.config/opencode or ~/.local/share/opencode (XDG_DATA_HOME and OPENCODE_DB override the directory and file)',
       reader: 'implemented',
       categories: {

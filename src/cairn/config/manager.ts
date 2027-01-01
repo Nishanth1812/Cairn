@@ -2,6 +2,7 @@ import { copyFile, mkdir, readFile } from 'node:fs/promises';
 import { existsSync } from 'node:fs';
 import { dirname, join } from 'node:path';
 import { writeAtomic } from '../core/atomicWrite.js';
+import { restrictDirectoryToOwnerSync } from '../core/security/windowsAcl.js';
 import { getUserPaths } from './paths.js';
 
 export interface WeftConfig { version: 1; autoOnboard: boolean; maxTrackedFiles: number; retentionDays: number }
@@ -40,7 +41,10 @@ export async function loadConfig(path = configPath()): Promise<WeftConfig> {
 export async function saveConfig(config: WeftConfig, path = configPath()): Promise<void> {
   await refuseToReplaceCorruptConfig(path);
   const valid = validateConfig(config);
-  await mkdir(dirname(path), { recursive: true, mode: 0o700 });
+  const dir = dirname(path);
+  const dirExisted = existsSync(dir);
+  await mkdir(dir, { recursive: true, mode: 0o700 });
+  if (!dirExisted) restrictDirectoryToOwnerSync(dir);
   await writeAtomic(path, `${JSON.stringify(valid, null, 2)}\n`);
 }
 

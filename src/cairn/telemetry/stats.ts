@@ -18,7 +18,7 @@ export function getStats(db: Database.Database, since?: string) {
   const readsObserved = sum(['Read', 'Read-whole'], 'calls') > 0;
   return {
     // Native sweep counts only exist when the optional per-tool hook was enabled; zero is not evidence that no sweeps happened.
-    adoption: { percent: nativeCalls ? Math.round(100 * weftCalls / (weftCalls + nativeCalls)) : null, weftCalls, nativeCalls: nativeCalls || null, nativeCallsObserved: nativeCalls > 0 },
+    adoption: { percent: nativeCalls ? Math.round(100 * weftCalls / (weftCalls + nativeCalls)) : null, cairnCalls: weftCalls, weftCalls, nativeCalls: nativeCalls || null, nativeCallsObserved: nativeCalls > 0 },
     toolTokens: { calls: weftCalls, returned: sum(WEFT_TOOLS, 'returned') },
     promptHook: { injections: hook?.calls ?? 0, returned: hook?.returned ?? 0 },
     quality,
@@ -81,15 +81,32 @@ export function formatSignals({ empty, fallbacks }: ReturnType<typeof lookupSign
   ];
 }
 
+/**
+ * Lookups since `since` that a sweep followed before the same session's next lookup. One pass in id order: the SQL form of this
+ * (EXISTS with an OR over the session key) read every sweep row for every lookup.
+ */
+export function fallbackCounts(db: Database.Database, since: string | null): { lookups: number; fellBack: number } {
+  const rows = db.prepare(`SELECT session, tool, observed_at AS observedAt FROM tool_calls WHERE tool IN ('search','context',${SWEEP_LIST}) AND session IS NOT NULL ORDER BY id`)
+    .iterate() as IterableIterator<{ session: string; tool: string; observedAt: string }>;
+  const waiting = new Set<string>(); // sessions whose latest lookup is in the window and has no sweep yet
+  let lookups = 0, fellBack = 0;
+  for (const { session, tool, observedAt } of rows) {
+    if (WEFT_TOOLS.includes(tool)) {
+      // A lookup outside the window still ends the one before it.
+      if (since === null || observedAt >= since) { lookups++; waiting.add(session); } else waiting.delete(session);
+    } else {
+      // The sweep answers its own session and, from a subagent "<session>-<agent>", the "<session>-" lookups above it.
+      for (const key of sessionPrefixKeys(session)) if (waiting.delete(key)) fellBack++;
+    }
+  }
+  return { lookups, fellBack };
+}
+
 /** Did Cairn Context answer, or did the agent fall back? Everything comes from rows already written; nothing is estimated. */
 function qualityStats(db: Database.Database, since?: string) {
   const s = since ?? null;
   // A lookup "fell back" when the same session (or one of its subagents "<session>-<agent>") ran a sweep after it and before its next Cairn Context lookup.
-  const fallback = db.prepare(`SELECT COUNT(*) AS lookups, COALESCE(SUM(EXISTS(
-      SELECT 1 FROM tool_calls n WHERE (n.session = t.session OR (substr(t.session, -1) = '-' AND n.session >= t.session AND n.session <= t.session || char(1114111)))
-        AND n.tool IN (${SWEEP_LIST}) AND n.id > t.id
-        AND n.id < COALESCE((SELECT MIN(w.id) FROM tool_calls w WHERE w.session = t.session AND w.tool IN ('search','context') AND w.id > t.id), 9223372036854775807))), 0) AS fellBack
-    FROM tool_calls t WHERE t.tool IN ('search','context') AND t.session IS NOT NULL AND (? IS NULL OR t.observed_at>=?)`).get(s, s) as { lookups: number; fellBack: number };
+  const fallback = fallbackCounts(db, s);
   const feedback = db.prepare('SELECT kind, COUNT(*) AS n FROM lookup_feedback WHERE (? IS NULL OR observed_at>=?) GROUP BY kind').all(s, s) as { kind: string; n: number }[];
   return {
     followThroughPercent: followThrough(db, s),

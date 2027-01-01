@@ -43,7 +43,7 @@ test('the advice keeps the pre-tool hints when they were installed', () => {
 function followInstructionsFix() {
   const claude = join(home, '.claude', 'CLAUDE.md');
   writeFileSync(claude, readFileSync(claude, 'utf8').replace('BEGIN WEFT MANAGED BLOCK -->\n', 'BEGIN WEFT MANAGED BLOCK -->\ndrifted\n'));
-  const fix = /claude-code instructions: missing; fix: cairn context (setup .*)/.exec(cli(['doctor']).stdout)?.[1];
+  const fix = /claude-code instructions: stale; fix: cairn context (setup .*)/.exec(cli(['doctor']).stdout)?.[1];
   assert.ok(fix, 'doctor offers a fix for drifted instructions');
   const fixed = cli(fix.trim().split(' '));
   assert.equal(fixed.status, 0, fixed.stderr);

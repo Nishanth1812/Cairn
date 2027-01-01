@@ -18,6 +18,8 @@ export function buildSearchText(text: string): string {
 
 export function buildSearchExtra(text: string): string {
   const extra = new Set<string>();
-  for (const [name] of text.matchAll(IDENTIFIER)) for (const part of splitIdentifier(name)) extra.add(part);
+  for (const [name] of text.matchAll(IDENTIFIER)) {
+    if (/[A-Z]/.test(name)) for (const part of splitIdentifier(name)) extra.add(part); // without a capital there is nothing to split
+  }
   return extra.size ? [...extra].join(' ').slice(0, MAX_EXTRA) : '';
 }

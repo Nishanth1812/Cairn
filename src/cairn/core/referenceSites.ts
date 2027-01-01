@@ -36,6 +36,13 @@ function wildcardReexportSpecifier(sourceLine: string): string | undefined {
   return sourceLine.match(/^\s*export\s+(?:type\s+)?\*(?:\s+as\s+[\w$]+)?\s+from\s+['"]([^'"]+)['"]/)?.[1];
 }
 
+/**
+ * A whole word of code. A patch finds the files that mention a name through the full-text index, so every word boundary here
+ * must be one there too. SQLite's Unicode tables are old and glue newer emoji and symbols to the word beside them, so only
+ * ASCII and long-established punctuation end a word; every other character is part of it.
+ */
+export const WORD = /[^\x00-\x23\x25-\x2f\x3a-\x40\x5b-\x5e\x60\x7b-\x7f\u00a0-\u00a9\u00ab-\u00b1\u00b4\u00b6-\u00b8\u00bb\u00bf\u00d7\u00f7\u2000-\u2064\u2190-\u22ff\u2500-\u257f\u3000-\u3003\u3008-\u3011]+/gu;
+
 export function referenceSites(
   chunks: Array<{ startLine: number; safeText: string }>,
   symbols: Array<{ name: string; kind: string; startLine: number; endLine: number }>,
@@ -66,7 +73,7 @@ export function referenceSites(
       inImport = nextInImport;
       const groupName = owner?.name ?? 'module level';
       const symbolKind = owner?.kind ?? 'module';
-      for (const match of code.matchAll(/[\p{L}\p{N}_$]+/gu)) {
+      for (const match of code.matchAll(WORD)) {
         const identifier = match[0]!;
         if (!targetNames.has(identifier)) continue;
 // A declaration's own name is its first occurrence at or after its start line, whatever the language's keyword is.

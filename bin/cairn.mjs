@@ -3,6 +3,12 @@
 import { existsSync } from 'node:fs';
 import { fileURLToPath, pathToFileURL } from 'node:url';
 
+const nodeMajor = Number(process.versions.node.split('.')[0]);
+if (!Number.isFinite(nodeMajor) || nodeMajor < 24) {
+  console.error(`cairn requires Node.js 24 or newer (current: ${process.version}).`);
+  process.exit(1);
+}
+
 const at = (p) => fileURLToPath(new URL(p, import.meta.url));
 const CONTEXT = at('../dist/context.js');
 const OPTIMIZE = at('../dist/optimize.js');

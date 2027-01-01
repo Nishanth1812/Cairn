@@ -3,6 +3,7 @@ import { posix as path } from 'node:path';
 import type { SearchResult } from './types.js';
 import { referenceSites, type ReferenceSite } from '../core/referenceSites.js';
 import { CODE_LANGUAGES } from '../indexer/symbols.js';
+import { ftsRepoToken } from '../storage/migrator.js';
 import { queryTerms } from './query.js';
 
 export interface ReferenceHit { path: string; line: number; name: string; kind: string; referenceKind: 'call' | 'import' | 're-export' | 'module-level'; groupName: string }
@@ -12,13 +13,14 @@ const LANGUAGES = CODE_LANGUAGES.map((language) => `'${language}'`).join(', ');
 export function searchChunks(db: Database.Database, repoId: string, query: string, limit = 20): SearchResult[] {
   const terms = queryTerms(query);
   if (!terms.length || !Number.isFinite(limit) || limit < 1) return [];
-  const match = terms.map(term => `"${term.replaceAll('"', '""')}"`).join(' OR ');
+  const termsMatch = terms.map(term => `"${term.replaceAll('"', '""')}"`).join(' OR ');
+  const match = `repo_scope:${ftsRepoToken(repoId)} AND (${termsMatch})`;
   const state = db.prepare('SELECT active_generation FROM repo_index_state WHERE repo_id = ?').get(repoId) as { active_generation: number | null } | undefined;
   if (state?.active_generation == null) return [];
   // Symbols are looked up only for the rows that survive the LIMIT; doing it per match cost 4-5x the search itself.
   const rows = db.prepare(`
     WITH top AS MATERIALIZED (
-      SELECT f.id AS fileId, f.path, c.start_line AS startLine, c.end_line AS endLine, c.safe_text AS safeText, bm25(chunk_fts, 6.0, 4.0, 1.0) AS rank
+      SELECT f.id AS fileId, f.path, c.start_line AS startLine, c.end_line AS endLine, c.safe_text AS safeText, bm25(chunk_fts, 0.0, 6.0, 4.0, 1.0) AS rank
       FROM chunk_fts
       JOIN chunks c ON c.id = chunk_fts.rowid
       JOIN files f ON f.id = c.file_id
@@ -71,24 +73,25 @@ export function searchReferences(db: Database.Database, repoId: string, name: st
 function scanReferences(db: Database.Database, repoId: string, name: string): ReferenceHit[] {
   const state = db.prepare('SELECT active_generation FROM repo_index_state WHERE repo_id = ?').get(repoId) as { active_generation: number | null } | undefined;
   if (state?.active_generation == null) return [];
-  const targets = db.prepare('SELECT DISTINCT f.path FROM symbols s JOIN files f ON f.id = s.file_id WHERE s.name = ? AND f.repo_id = ? AND f.generation_id = ?')
-    .all(name, repoId, state.active_generation) as Array<{ path: string }>;
+  const targets = db.prepare('SELECT DISTINCT f.path, s.name FROM symbols s JOIN files f ON f.id = s.file_id WHERE s.name COLLATE NOCASE = ? AND f.repo_id = ? AND f.generation_id = ?')
+    .all(name, repoId, state.active_generation) as Array<{ path: string; name: string }>;
   if (!targets.length) return [];
   if (db.prepare('SELECT 1 FROM reference_index_generations WHERE generation_id = ?').get(state.active_generation)) return searchIndexedReferences(db, repoId, state.active_generation, name, targets);
   // A generation from an older version has no stored sites until its rebuild finishes: read them from the files that can hold one.
   const files = db.prepare(`
     SELECT f.id, f.path, f.language FROM files f
     WHERE f.repo_id = ? AND f.generation_id = ? AND f.language IN (${LANGUAGES})
-      AND EXISTS (SELECT 1 FROM chunks c WHERE c.file_id = f.id AND (instr(c.safe_text, ?) > 0 OR (instr(c.safe_text, 'export') > 0 AND instr(c.safe_text, '*') > 0)))
+      AND EXISTS (SELECT 1 FROM chunks c WHERE c.file_id = f.id AND (instr(lower(c.safe_text), lower(?)) > 0 OR (instr(c.safe_text, 'export') > 0 AND instr(c.safe_text, '*') > 0)))
   `).all(repoId, state.active_generation, name) as Array<{ id: number; path: string; language: string }>;
-  const getSymbols = db.prepare('SELECT name, kind, start_line AS startLine, end_line AS endLine FROM symbols WHERE file_id = ? ORDER BY start_line');
+  const getSymbols = db.prepare('SELECT name, kind, start_line AS startLine, end_line AS endLine FROM symbols WHERE file_id = ? ORDER BY start_line, id');
   const getChunks = db.prepare('SELECT start_line AS startLine, safe_text AS safeText FROM chunks WHERE file_id = ? ORDER BY start_line');
-  const sites = files.flatMap((file) => referenceSites(getChunks.all(file.id) as Array<{ startLine: number; safeText: string }>, getSymbols.all(file.id) as Array<{ name: string; kind: string; startLine: number; endLine: number }>, file.language, new Set([name])).map((site) => ({ ...site, path: file.path })));
+  const declaredNames = new Set(targets.map((target) => target.name));
+  const sites = files.flatMap((file) => referenceSites(getChunks.all(file.id) as Array<{ startLine: number; safeText: string }>, getSymbols.all(file.id) as Array<{ name: string; kind: string; startLine: number; endLine: number }>, file.language, declaredNames).map((site) => ({ ...site, path: file.path })));
   return referenceHits(sites, targets);
 }
 
 function searchIndexedReferences(db: Database.Database, repoId: string, generationId: number, name: string, targets: Array<{ path: string }>): ReferenceHit[] {
-  const sites = db.prepare(`SELECT f.path, r.identifier, r.line, r.group_name AS groupName, r.symbol_kind AS symbolKind, r.reference_kind AS referenceKind, r.specifier FROM reference_sites r JOIN files f ON f.id = r.file_id WHERE (r.identifier = ? OR (r.identifier = '' AND r.specifier IS NOT NULL)) AND f.repo_id = ? AND f.generation_id = ? AND f.language IN (${LANGUAGES})`)
+  const sites = db.prepare(`SELECT f.path, r.identifier, r.line, r.group_name AS groupName, r.symbol_kind AS symbolKind, r.reference_kind AS referenceKind, r.specifier FROM reference_sites r JOIN files f ON f.id = r.file_id WHERE (r.identifier COLLATE NOCASE = ? OR (r.identifier = '' AND r.specifier IS NOT NULL)) AND f.repo_id = ? AND f.generation_id = ? AND f.language IN (${LANGUAGES})`)
     .all(name, repoId, generationId) as Array<ReferenceSite & { path: string }>;
   return referenceHits(sites, targets);
 }
@@ -110,7 +113,8 @@ function resolveModule(file: string, specifier: string): string { return stripSo
 export function countSearchFiles(db: Database.Database, repoId: string, query: string): number {
   const terms = queryTerms(query);
   if (!terms.length) return 0;
-  const match = terms.map(term => `"${term.replaceAll('"', '""')}"`).join(' OR ');
+  const termsMatch = terms.map(term => `"${term.replaceAll('"', '""')}"`).join(' OR ');
+  const match = `repo_scope:${ftsRepoToken(repoId)} AND (${termsMatch})`;
   const state = db.prepare('SELECT active_generation FROM repo_index_state WHERE repo_id = ?').get(repoId) as { active_generation: number | null } | undefined;
   if (state?.active_generation == null) return 0;
   return (db.prepare('SELECT COUNT(DISTINCT f.path) AS count FROM chunk_fts JOIN chunks c ON c.id = chunk_fts.rowid JOIN files f ON f.id = c.file_id WHERE chunk_fts MATCH ? AND f.repo_id = ? AND f.generation_id = ?').get(match, repoId, state.active_generation) as { count: number }).count;

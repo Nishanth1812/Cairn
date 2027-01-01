@@ -22,10 +22,14 @@ test('Cairn Context uses its initialized state', () => {
   const env = { ...process.env, HOME: home, USERPROFILE: home, APPDATA: join(home, 'roaming'), LOCALAPPDATA: join(home, 'local'), XDG_CONFIG_HOME: join(home, 'config'), XDG_STATE_HOME: join(home, 'state'), XDG_CACHE_HOME: join(home, 'cache') };
   try {
     execFileSync(process.execPath, [bin, 'context', 'init'], { env });
+    const beforeSetup = spawnSync(process.execPath, [bin, 'context', 'doctor', '--json'], { env, encoding: 'utf8' });
+    assert.equal(beforeSetup.status, 4);
+    assert.equal(JSON.parse(beforeSetup.stdout).data.database, 'ok');
+    execFileSync(process.execPath, [bin, 'context', 'setup', '--harness', 'claude-code'], { env });
     const result = JSON.parse(execFileSync(process.execPath, [bin, 'context', 'doctor', '--json'], { env, encoding: 'utf8' }));
     assert.equal(result.ok, true);
   } finally {
-    rmSync(home, { recursive: true, force: true });
+    rmSync(home, { recursive: true, force: true, maxRetries: 30, retryDelay: 200 });
   }
 });
 
@@ -66,10 +70,10 @@ test('a query runs directly after cairn context', () => {
         assert.equal(fetched.ok, true);
       }
     } finally {
-      rmSync(aliasHome, { recursive: true, force: true });
-      rmSync(linkParent, { recursive: true, force: true });
+      rmSync(linkParent, { recursive: true, force: true, maxRetries: 30, retryDelay: 200 });
+      rmSync(aliasHome, { recursive: true, force: true, maxRetries: 30, retryDelay: 200 });
     }
   } finally {
-    rmSync(home, { recursive: true, force: true });
+    rmSync(home, { recursive: true, force: true, maxRetries: 30, retryDelay: 200 });
   }
 });

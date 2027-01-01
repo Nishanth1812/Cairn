@@ -4,7 +4,7 @@ import { existsSync, readdirSync, readFileSync, rmSync, statSync, unlinkSync, wr
 import { join } from 'node:path';
 import type Database from 'better-sqlite3';
 import { loadConfig } from '../config/manager.js';
-import { openDatabase } from './db.js';
+import { databasePath, openDatabase } from './db.js';
 import { migrate } from './migrator.js';
 
 // Housekeeping that keeps the state directory bounded. It runs at most once a day, detached from the hook that asked for it,
@@ -148,8 +148,16 @@ export function runMaintenance(db: Database.Database, stateDir: string, options:
     const repos = (db.prepare('SELECT id FROM repositories').all() as Array<{ id: string }>).map((row) => row.id);
     report.repoStampsRemoved = removeRepoStamps(stateDir, repos);
   }
-  // Conservative: only reclaims pages already free; a no-op unless the database uses incremental auto-vacuum.
-  try { db.pragma('incremental_vacuum(200)'); report.incrementalVacuum = 'ok'; } catch { /* leave it for the next run */ }
+  // Conservative: only reclaims pages already free when auto_vacuum=INCREMENTAL (2). Report skipped instead of ok when disabled.
+  try {
+    const autoVacuum = Number(db.pragma('auto_vacuum', { simple: true }) ?? 0);
+    if (autoVacuum === 2) {
+      db.pragma('incremental_vacuum(200)');
+      report.incrementalVacuum = 'ok';
+    } else {
+      report.incrementalVacuum = 'skipped';
+    }
+  } catch { /* leave it for the next run */ }
   try {
     const result = db.pragma('wal_checkpoint(TRUNCATE)') as Array<{ busy: number }>;
     report.walCheckpoint = result[0]?.busy ? 'busy' : 'truncated';
@@ -165,7 +173,7 @@ function lastRun(stateDir: string): number | undefined {
 
 /** True when there is a database to tidy and the last run is at least a day old. Reads one small file; never opens the database. */
 export function maintenanceDue(stateDir: string, now = Date.now()): boolean {
-  if (!existsSync(join(stateDir, 'weft.db'))) return false;
+  if (!existsSync(databasePath(stateDir))) return false;
   const last = lastRun(stateDir);
   return last === undefined || now - last >= MAINTENANCE_INTERVAL_MS;
 }

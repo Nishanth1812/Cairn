@@ -241,7 +241,60 @@ DROP TABLE transcript_files;
 DROP TABLE repo_config_overrides;
 ALTER TABLE repo_index_state DROP COLUMN git_head;
 `;
-const migrations = [{ version: 1, sql: v1 }, { version: 2, sql: v2 }, { version: 3, sql: v3 }, { version: 4, sql: v4 }, { version: 5, sql: v5 }, { version: 6, sql: v6 }, { version: 7, sql: v7 }, { version: 8, sql: v8 }, { version: 9, sql: v9 }, { version: 10, sql: v10 }, { version: 11, sql: v11 }, { version: 12, sql: v12 }, { version: 13, sql: v13 }, { version: 14, sql: v14 }, { version: 15, sql: v15 }, { version: 16, sql: v16 }];
+// Repo-scoped FTS5 (eliminates cross-repo scanning on common terms), chunk-level delete/update FTS triggers so direct
+// chunk modifications cannot desync FTS, case-insensitive reference-site index, and clean-tree fast-path metadata.
+const v17 = `
+DROP TRIGGER IF EXISTS chunks_ai;
+DROP TRIGGER IF EXISTS chunks_ad;
+DROP TRIGGER IF EXISTS chunks_au;
+DROP TRIGGER IF EXISTS chunks_bd;
+DROP TRIGGER IF EXISTS chunks_bu;
+DROP TRIGGER IF EXISTS files_bd;
+DROP VIEW IF EXISTS chunk_fts_content;
+DROP TABLE IF EXISTS chunk_fts;
+CREATE VIEW chunk_fts_content AS
+  SELECT c.id, 'r' || hex(f.repo_id) AS repo_scope, m.path_text, m.symbol_text,
+    c.safe_text || CASE WHEN c.search_extra = '' THEN '' ELSE char(10) || c.search_extra END AS search_text
+  FROM chunks c JOIN files f ON f.id = c.file_id JOIN file_search_meta m ON m.file_id = c.file_id;
+CREATE VIRTUAL TABLE chunk_fts USING fts5(
+  repo_scope, path_text, symbol_text, search_text, content='chunk_fts_content', content_rowid='id', tokenize='porter unicode61 remove_diacritics 2'
+);
+INSERT INTO chunk_fts(chunk_fts) VALUES('rebuild');
+CREATE TRIGGER chunks_ai AFTER INSERT ON chunks BEGIN
+  INSERT INTO chunk_fts(rowid, repo_scope, path_text, symbol_text, search_text)
+    SELECT new.id, 'r' || hex(f.repo_id), m.path_text, m.symbol_text, new.safe_text || CASE WHEN new.search_extra = '' THEN '' ELSE char(10) || new.search_extra END
+    FROM files f JOIN file_search_meta m ON m.file_id = f.id WHERE f.id = new.file_id;
+END;
+CREATE TRIGGER chunks_bd BEFORE DELETE ON chunks BEGIN
+  INSERT INTO chunk_fts(chunk_fts, rowid, repo_scope, path_text, symbol_text, search_text)
+    SELECT 'delete', old.id, 'r' || hex(f.repo_id), m.path_text, m.symbol_text, old.safe_text || CASE WHEN old.search_extra = '' THEN '' ELSE char(10) || old.search_extra END
+    FROM files f JOIN file_search_meta m ON m.file_id = f.id WHERE f.id = old.file_id;
+END;
+CREATE TRIGGER chunks_bu BEFORE UPDATE OF safe_text, search_extra, file_id ON chunks BEGIN
+  INSERT INTO chunk_fts(chunk_fts, rowid, repo_scope, path_text, symbol_text, search_text)
+    SELECT 'delete', old.id, 'r' || hex(f.repo_id), m.path_text, m.symbol_text, old.safe_text || CASE WHEN old.search_extra = '' THEN '' ELSE char(10) || old.search_extra END
+    FROM files f JOIN file_search_meta m ON m.file_id = f.id WHERE f.id = old.file_id;
+END;
+CREATE TRIGGER chunks_au AFTER UPDATE OF safe_text, search_extra, file_id ON chunks BEGIN
+  INSERT INTO chunk_fts(rowid, repo_scope, path_text, symbol_text, search_text)
+    SELECT new.id, 'r' || hex(f.repo_id), m.path_text, m.symbol_text, new.safe_text || CASE WHEN new.search_extra = '' THEN '' ELSE char(10) || new.search_extra END
+    FROM files f JOIN file_search_meta m ON m.file_id = f.id WHERE f.id = new.file_id;
+END;
+CREATE TRIGGER files_bd BEFORE DELETE ON files BEGIN
+  DELETE FROM chunks WHERE file_id = old.id;
+  DELETE FROM file_search_meta WHERE file_id = old.id;
+END;
+CREATE INDEX idx_reference_sites_identifier_nocase ON reference_sites(identifier COLLATE NOCASE, file_id);
+ALTER TABLE repo_index_state ADD COLUMN git_head TEXT;
+ALTER TABLE repo_index_state ADD COLUMN git_clean INTEGER NOT NULL DEFAULT 0;
+`;
+
+/** Exact single-token repo scope key matching SQLite's `'r' || hex(f.repo_id)` in `chunk_fts`. */
+export function ftsRepoToken(repoId: string): string {
+  return `r${Buffer.from(repoId, 'utf8').toString('hex').toUpperCase()}`;
+}
+
+const migrations = [{ version: 1, sql: v1 }, { version: 2, sql: v2 }, { version: 3, sql: v3 }, { version: 4, sql: v4 }, { version: 5, sql: v5 }, { version: 6, sql: v6 }, { version: 7, sql: v7 }, { version: 8, sql: v8 }, { version: 9, sql: v9 }, { version: 10, sql: v10 }, { version: 11, sql: v11 }, { version: 12, sql: v12 }, { version: 13, sql: v13 }, { version: 14, sql: v14 }, { version: 15, sql: v15 }, { version: 16, sql: v16 }, { version: 17, sql: v17 }];
 const checksum = (sql: string) => createHash('sha256').update(sql).digest('hex');
 // Migration 1 creates the ledger. Executing it as IF NOT EXISTS keeps a re-run from failing; the stored checksum is still of the original text.
 const sqlToRun = (migration: { sql: string }) => migration.sql.replace('CREATE TABLE schema_migrations ', 'CREATE TABLE IF NOT EXISTS schema_migrations ');
@@ -273,8 +326,8 @@ function checkApplied(applied: Map<number, string>, warn: (message: string) => v
   const known = new Map(migrations.map((migration) => [migration.version, migration]));
   const latestVersion = Math.max(...known.keys());
   for (const version of applied.keys()) {
-    if (version > latestVersion) throw new Error(`Database schema version ${version} is newer than this Weft supports (${latestVersion}); update Weft before using this database.`);
-    if (!known.has(version)) throw new Error(`Database contains unknown migration version ${version}; this Weft version cannot safely use it.`);
+    if (version > latestVersion) throw new Error(`Database schema version ${version} is newer than this Cairn supports (${latestVersion}); update Cairn before using this database.`);
+    if (!known.has(version)) throw new Error(`Database contains unknown migration version ${version}; this Cairn version cannot safely use it.`);
     if (checksum(known.get(version)!.sql) !== applied.get(version)) warn(`migration ${version} text differs from the one applied to this database; keeping the database as is`);
   }
 }
@@ -302,6 +355,10 @@ export function migrate(db: Database.Database, now: () => string = () => new Dat
   if (ran.includes(11) && !ran.includes(1) && options.vacuum !== false) {
     db.pragma('wal_checkpoint(TRUNCATE)');
     db.exec('VACUUM');
+  } else if ((ran.includes(16) || ran.includes(17)) && !ran.includes(1) && options.vacuum !== false) {
+    if (Number(db.pragma('auto_vacuum', { simple: true }) ?? 0) === 2) {
+      try { db.pragma('incremental_vacuum(500)'); } catch { /* ignore */ }
+    }
   }
   return ran;
 }

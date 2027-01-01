@@ -37,7 +37,7 @@ test('two processes creating the same fresh state both succeed and write each mi
     assert.equal(first.code, 0, first.stderr);
     assert.equal(second.code, 0, second.stderr);
     const rows = ledger(env.HOME);
-    assert.deepEqual(rows.map((row) => row.version), Array.from({ length: 16 }, (_, index) => index + 1), `round ${round}`);
+    assert.deepEqual(rows.map((row) => row.version), Array.from({ length: 17 }, (_, index) => index + 1), `round ${round}`);
   }
 });
 
@@ -49,6 +49,10 @@ test('an applied migration whose text changed is a warning, not a lockout', () =
   const result = spawnSync('node', ['--no-warnings', BIN, 'repos', 'list'], { env, encoding: 'utf8' });
   assert.equal(result.status, 0, result.stderr);
   assert.match(result.stderr, /migration 11 text differs from the one applied/);
+  const jsonResult = spawnSync('node', ['--no-warnings', BIN, 'repos', 'list', '--json'], { env, encoding: 'utf8' });
+  assert.equal(jsonResult.status, 0, jsonResult.stderr);
+  const envelope = JSON.parse(jsonResult.stdout);
+  assert.ok(envelope.warnings.some((w) => /migration 11 text differs from the one applied/.test(w)), JSON.stringify(envelope.warnings));
 });
 
 test('a database written by a newer Cairn Context still refuses to run', () => {
@@ -56,7 +60,9 @@ test('a database written by a newer Cairn Context still refuses to run', () => {
   assert.equal(spawnSync('node', ['--no-warnings', BIN, 'init'], { env, encoding: 'utf8' }).status, 0);
   const db = new Database(stateDbPath(env.HOME));
   try { db.prepare("INSERT INTO schema_migrations (version, applied_at, checksum) VALUES (99, 'now', 'x')").run(); } finally { db.close(); }
-  const result = spawnSync('node', ['--no-warnings', BIN, 'repos', 'list'], { env, encoding: 'utf8' });
-  assert.notEqual(result.status, 0);
-  assert.match(result.stderr + result.stdout, /schema version 99 is newer than this Weft supports/);
+  const result = spawnSync('node', ['--no-warnings', BIN, 'repos', 'list', '--json'], { env, encoding: 'utf8' });
+  assert.equal(result.status, 6);
+  const envelope = JSON.parse(result.stdout);
+  assert.equal(envelope.status, 'integrity_violation');
+  assert.match(envelope.errors[0], /schema version 99 is newer than this Cairn supports/);
 });

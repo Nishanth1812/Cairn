@@ -1,4 +1,4 @@
-> Historical plan: paths used the former waymark/ layout; current code lives in src/cairn/.
+> **Historical plan (2026-11-05 baseline):** Paths below used the former `src/waymark/` layout and pre-Optimize CLI surface. Current code lives in `src/cairn/` and `bin/cairn.mjs` now ships `context`, `optimize`, and `doctor`.
 
 # Cairn Workflow Roadmap
 

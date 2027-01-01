@@ -38,3 +38,42 @@ test('a file that contains the replacement character is indexed; invalid UTF-8 i
     assert.deepEqual(fx.json(['search', 'latinMark', '--exact']).data, []);
   } finally { fx.cleanup(); }
 });
+
+test('git info/exclude and core.excludesFile match git ls-files --exclude-standard', () => {
+  const fx = cliFixture('exclude-stack', {
+    'keep.js': 'export const keepMarker = 1;\n',
+    'info-ignored.js': 'export const infoIgnoredMarker = 2;\n',
+    'global-ignored.js': 'export const globalIgnoredMarker = 3;\n',
+    'unignored-by-gitignore.js': 'export const negatedMarker = 4;\n',
+  });
+  try {
+    writeFileSync(join(fx.repo, '.git', 'info', 'exclude'), 'info-ignored.js\nunignored-by-gitignore.js\n');
+    const globalIgnore = join(fx.home, 'global-git-ignore');
+    writeFileSync(globalIgnore, 'global-ignored.js\n');
+    fx.git('config', 'core.excludesFile', globalIgnore);
+    writeFileSync(join(fx.repo, '.gitignore'), '!unignored-by-gitignore.js\n');
+    fx.json(['search', 'Marker']);
+    const expected = fx.git('-c', 'core.quotePath=false', 'ls-files', '--others', '--exclude-standard').split('\n').filter((path) => path && !path.endsWith('.gitignore')).sort();
+    assert.deepEqual(indexedPaths(fx).sort(), expected);
+    assert.ok(expected.includes('keep.js'));
+    assert.ok(expected.includes('unignored-by-gitignore.js'));
+    assert.ok(!expected.includes('info-ignored.js'));
+    assert.ok(!expected.includes('global-ignored.js'));
+  } finally { fx.cleanup(); }
+});
+
+test('node_modules, dist, and build are skipped by default without .gitignore, while .gitignore negation overrides them', () => {
+  const fx = cliFixture('default-skips', {
+    'src/app.js': 'export const appMarker = 1;\n',
+    'node_modules/pkg/index.js': 'export const depMarker = 2;\n',
+    'dist/bundle.js': 'export const distMarker = 3;\n',
+    'build/out.js': 'export const buildMarker = 4;\n',
+  });
+  try {
+    fx.json(['search', 'Marker']);
+    assert.deepEqual(indexedPaths(fx), ['src/app.js']);
+    writeFileSync(join(fx.repo, '.gitignore'), '!/dist/\n');
+    fx.json(['index', '--force']);
+    assert.deepEqual(indexedPaths(fx).sort(), ['dist/bundle.js', 'src/app.js']);
+  } finally { fx.cleanup(); }
+});

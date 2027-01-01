@@ -14,7 +14,8 @@ import { selectProjects } from '../optimize/projects.js';
 import { claudeProjectsRoot, listClaudeProjects } from '../optimize/claudeTranscript.js';
 import { codexProjectsRoot, listCodexProjects } from '../optimize/codexTranscript.js';
 import { listOpenCodeSessions, opencodeDatabasePath } from '../optimize/opencodeTranscript.js';
-import { redactDeep, redactSafe } from '../core/security/redactor.js';
+import { redactSafe } from '../core/security/redactor.js';
+import { buildJsonEnvelope } from './envelope.js';
 
 type Result = { code: number; status?: string; data?: unknown; warnings?: string[]; errors?: string[] };
 
@@ -34,6 +35,7 @@ Audit options:
   --project <dir|name>   audit one project (Claude Code directory name, Codex working
                          directory, or OpenCode project directory; default: every project)
   --session-id <id>      audit one exact session ID; whether it is still running is unknown
+  --sessions <n>         cap audited sessions (default 500; truncation is reported)
   --recent              prioritize recently modified local files (mtime estimate for Claude/Codex;
                          OpenCode uses session activity metadata)
   --with-cairn-telemetry  add each session's cairn context lookups (claude-code only; the Cairn state
@@ -226,7 +228,9 @@ export async function runOptimize(argv: string[]): Promise<number> {
         if (flag.startsWith('--')) { index++; continue; }
         throw new OptimizeError(`Unexpected argument "${flag}".`, 2, 'invalid_arguments');
       }
-      const home = resolveHome();
+      const explicitHome = option('--home');
+      const home = explicitHome ?? homeDirectory();
+      const isolated = explicitHome !== undefined;
       const rawHost = option('--host');
       let host: AuditHost = 'claude-code';
       if (rawHost !== undefined) {
@@ -235,9 +239,9 @@ export async function runOptimize(argv: string[]): Promise<number> {
       }
       if (!flags.includes('--consent')) {
         const location = host === 'codex'
-          ? `session rollouts under ${codexProjectsRoot(home)} (CODEX_HOME or ~/.codex/sessions)`
+          ? `session rollouts under ${codexProjectsRoot(home, { ignoreEnv: isolated })} (CODEX_HOME or ~/.codex/sessions)`
           : host === 'opencode'
-            ? `the database at ${opencodeDatabasePath({ home })}`
+            ? `the database at ${opencodeDatabasePath({ home, ...(isolated ? { env: {} } : {}) })}`
             : `transcripts under ${claudeProjectsRoot(home)}`;
         throw new OptimizeError(`Reading local session metadata requires consent. The command would read ${location} read-only and list session IDs. Re-run with --consent.`, 3, 'missing_resource');
       }
@@ -250,11 +254,11 @@ export async function runOptimize(argv: string[]): Promise<number> {
       let listed: ListedSession[];
       try {
         if (host === 'opencode') {
-          listed = (await listOpenCodeSessions(opencodeDatabasePath({ home }))).map(({ sessionId, project, startedAt, endedAt }) => ({
+          listed = (await listOpenCodeSessions(opencodeDatabasePath({ home, ...(isolated ? { env: {} } : {}) }))).map(({ sessionId, project, startedAt, endedAt }) => ({
             sessionId, project, ...(startedAt ? { startedAt } : {}), ...(endedAt ? { endedAt } : {}),
           }));
         } else {
-          const projects = host === 'codex' ? await listCodexProjects(home) : await listClaudeProjects(home);
+          const projects = host === 'codex' ? await listCodexProjects(home, { ignoreEnv: isolated }) : await listClaudeProjects(home);
           listed = projects.flatMap((entry) => entry.sessions.map(({ sessionId }) => ({ sessionId, project: entry.project })));
         }
       } catch (error) {
@@ -328,7 +332,9 @@ export async function runOptimize(argv: string[]): Promise<number> {
         if (flag.startsWith('--')) { index++; continue; }
         throw new OptimizeError(`Unexpected argument "${flag}".`, 2, 'invalid_arguments');
       }
-      const home = resolveHome();
+      const explicitHome = option('--home');
+      const home = explicitHome ?? homeDirectory();
+      const isolated = explicitHome !== undefined;
       const rawHost = option('--host');
       let host: AuditHost = 'claude-code';
       if (rawHost !== undefined) {
@@ -340,9 +346,9 @@ export async function runOptimize(argv: string[]): Promise<number> {
       const sessionId = option('--session-id');
       if (!flags.includes('--consent')) {
         const location = host === 'codex'
-          ? `session rollouts under ${codexProjectsRoot(home)} (CODEX_HOME or ~/.codex/sessions)`
+          ? `session rollouts under ${codexProjectsRoot(home, { ignoreEnv: isolated })} (CODEX_HOME or ~/.codex/sessions)`
           : host === 'opencode'
-            ? `the database at ${opencodeDatabasePath({ home })}`
+            ? `the database at ${opencodeDatabasePath({ home, ...(isolated ? { env: {} } : {}) })}`
             : `transcripts under ${claudeProjectsRoot(home)}`;
         throw new OptimizeError(
           `Reading local session history requires consent. The audit would read ${location} read-only, change nothing, and produce a local report. Re-run with --consent.`,
@@ -355,8 +361,8 @@ export async function runOptimize(argv: string[]): Promise<number> {
       }
       const withTelemetry = flags.includes('--with-cairn-telemetry');
       if (withTelemetry && host !== 'claude-code') throw new OptimizeError('--with-cairn-telemetry is available for the claude-code host only.', 2, 'invalid_arguments');
-      const report = await runAudit({ home, project, sessionId, maxSessions, host, recent: flags.includes('--recent'), perSession: withTelemetry });
-      const telemetry = withTelemetry ? await cairnTelemetry(report.sessions ?? [], option('--home')) : undefined;
+      const report = await runAudit({ home, explicitHome: isolated, project, sessionId, maxSessions, host, recent: flags.includes('--recent'), perSession: withTelemetry });
+      const telemetry = withTelemetry ? await cairnTelemetry(report.sessions ?? [], explicitHome) : undefined;
       if (json) return { code: 0, data: telemetry ? { ...report, cairnTelemetry: telemetry } : report };
       return { code: 0, data: summaryText(report) + (telemetry ? `\n\n${telemetryText(telemetry)}` : '') };
     }
@@ -364,11 +370,15 @@ export async function runOptimize(argv: string[]): Promise<number> {
   })().catch((error: unknown): Result => {
     if (error instanceof OptimizeError) return { code: error.exitCode, status: error.status, errors: [error.message] };
     if (error instanceof DataError) return { code: 3, status: 'missing_resource', errors: [error.message] };
-    return { code: 1, status: 'error', errors: [error instanceof Error ? error.message : String(error)] };
+    const message = error instanceof Error ? error.message : String(error);
+    if (/integrity violation|database disk image is malformed|schema version .* is newer|unknown migration version/i.test(message)) {
+      return { code: 6, status: 'integrity_violation', errors: [message] };
+    }
+    return { code: 1, status: 'error', errors: [message] };
   });
 
   if (json) {
-    process.stdout.write(`${JSON.stringify(redactDeep({ schema_version: 1, command: `optimize ${command ?? ''}`.trim(), ok: result.code === 0, status: result.status ?? (result.code === 0 ? 'success' : 'error'), data: result.data ?? null, warnings: result.warnings ?? [], errors: result.errors ?? [] }), null, 2)}\n`);
+    process.stdout.write(`${JSON.stringify(buildJsonEnvelope({ command: `optimize ${command ?? ''}`.trim(), code: result.code, status: result.status, data: result.data, warnings: result.warnings, errors: result.errors }), null, 2)}\n`);
     // The envelope carries the error for machines; stderr repeats it for humans (and keeps
     // the historical stderr contract for failed runs).
     for (const error of result.errors ?? []) process.stderr.write(`Error: ${redactSafe(error)}\n`);

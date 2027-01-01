@@ -12,7 +12,7 @@ export interface CandidateChunk {
   referenceCount?: number;
 }
 
-export interface SearchResult extends CandidateChunk {}
+export type SearchResult = CandidateChunk;
 
 export interface RankedChunk extends CandidateChunk {
   score: number;

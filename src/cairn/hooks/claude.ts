@@ -1,16 +1,17 @@
-import { existsSync, realpathSync } from 'node:fs';
-import { appendFile, mkdir, readFile, rename, stat, writeFile } from 'node:fs/promises';
+import { existsSync } from 'node:fs';
+import { appendFile, lstat, mkdir, readFile, realpath, rename, stat, writeFile } from 'node:fs/promises';
 import { spawn } from 'node:child_process';
 import { createHash } from 'node:crypto';
 import { homedir } from 'node:os';
-import { dirname, join, resolve } from 'node:path';
+import { dirname, isAbsolute, join, relative, resolve } from 'node:path';
 import { getUserPaths } from '../config/paths.js';
 import { writeAtomic } from '../core/atomicWrite.js';
 import { HOOK_BUSY_TIMEOUT_MS, openDatabase } from '../storage/db.js';
 import { CHECKPOINT_FILE_CAP } from '../storage/maintenance.js';
 import { migrate } from '../storage/migrator.js';
-import { latestVerification, resumeTask, saveCheckpoint } from '../memory/taskManager.js';
+import { latestVerification, resumeTask, saveHookCheckpoint } from '../memory/taskManager.js';
 import { runGit, type WorkingTreeStatus } from '../core/gitstate/gitRunner.js';
+import { canonicalizePathSync, findGitRootSync } from '../core/gitstate/gitRoot.js';
 import { computeWorkingTreeFingerprint } from '../core/fingerprint/hasher.js';
 import { estimateTokens } from '../core/estimate/tokenEstimator.js';
 import { redactSafe } from '../core/security/redactor.js';
@@ -22,10 +23,7 @@ const EVENTS = ['SessionStart', 'UserPromptSubmit', 'PreToolUse', 'Stop', 'PreCo
 type Event = typeof EVENTS[number];
 type GitState = (root: string, kind: 'status' | 'head') => Promise<WorkingTreeStatus | string | null>;
 export async function hookGitRoot(cwd: string): Promise<string | null> {
-  for (let dir = resolve(cwd); ; dir = dirname(dir)) {
-    if (existsSync(join(dir, '.git'))) return dir;
-    if (dirname(dir) === dir) return null;
-  }
+  return findGitRootSync(cwd);
 }
 // One `git status` spawn (~100ms on Windows) yields branch, HEAD and changes; memoised per root so status+head share it.
 const realGitState: GitState = (() => {
@@ -33,7 +31,7 @@ const realGitState: GitState = (() => {
   const load = (root: string) => {
     let hit = cache.get(root);
     if (!hit) {
-      hit = runGit(root, ['status', '--porcelain=v2', '--branch', '-z', '--untracked-files=all'], { timeoutMs: 1500 }).then((result) => {
+      hit = runGit(root, ['status', '--porcelain=v2', '--branch', '-z', '--untracked-files=all', '--ignore-submodules=dirty'], { timeoutMs: 1500 }).then((result) => {
         if (result.exitCode !== 0) return null;
         const staged: string[] = [], unstaged: string[] = [], untracked: string[] = [];
         let branch = 'HEAD', head: string | null = null;
@@ -58,15 +56,7 @@ const realGitState: GitState = (() => {
   };
   return async (root, kind) => { const state = await load(root); return kind === 'head' ? state?.head ?? null : state?.status ?? null; };
 })();
-const samePath = (a: string, b: string) => resolve(a).replace(/\\/g, '/').toLowerCase() === resolve(b).replace(/\\/g, '/').toLowerCase();
-const canonicalPath = (path: string): string => {
-  const resolved = resolve(path);
-  try {
-    return (realpathSync as typeof realpathSync & { native?: (path: string) => string }).native?.(resolved) ?? realpathSync(resolved);
-  } catch {
-    return resolved;
-  }
-};
+const slashPath = (p: string) => resolve(p).replace(/\\/g, '/');
 
 // Starts the memoised git call now so it runs while the caller opens the database and checks onboarding.
 export function prefetchGitState(cwd: string, stateDir?: string): void {
@@ -80,12 +70,19 @@ export function hookDatabase(stateDir: string): Database.Database {
   catch (error) { db.close(); throw error; }
 }
 export function repoFor(db: Database.Database, cwd: string) {
-  const canonical = canonicalPath(cwd);
-  return db.prepare('SELECT id, root_path AS rootPath, display_name AS name FROM repositories').all()
-    .find((repo) => {
-      const rootPath = (repo as { rootPath: string }).rootPath;
-      return samePath(rootPath, cwd) || samePath(rootPath, canonical);
-    }) as { id: string; rootPath: string; name: string } | undefined;
+  // Compare with SQLite lower() on both sides so non-ASCII capitals (e.g. É) are not lowercased only on the JS side.
+  const raw = slashPath(cwd);
+  const canonical = slashPath(canonicalizePathSync(cwd));
+  const hit = db.prepare('SELECT id, root_path AS rootPath, display_name AS name FROM repositories WHERE lower(root_path) = lower(?) OR lower(root_path) = lower(?) LIMIT 1')
+    .get(raw, canonical) as { id: string; rootPath: string; name: string } | undefined;
+  if (hit) return hit;
+  // Fallback for non-ASCII case differences on case-insensitive filesystems.
+  const rawFold = raw.toLowerCase(), canonicalFold = canonical.toLowerCase();
+  const rows = db.prepare('SELECT id, root_path AS rootPath, display_name AS name FROM repositories').all() as Array<{ id: string; rootPath: string; name: string }>;
+  return rows.find((repo) => {
+    const folded = slashPath(repo.rootPath).toLowerCase();
+    return folded === rawFold || folded === canonicalFold;
+  });
 }
 function latestTask(db: Database.Database, repoId: string) {
   return db.prepare("SELECT id, title FROM tasks WHERE repo_id = ? AND status = 'active' ORDER BY updated_at DESC LIMIT 1").get(repoId) as { id: string; title: string } | undefined;
@@ -98,14 +95,15 @@ const CONTEXT_TOKEN_BUDGET = 400;
 /** Repo-controlled text goes into the agent's context: control characters and line breaks become a space, and the length is capped. */
 export const plain = (text: string, max: number): string => text.replace(/[\p{Cc}\u2028\u2029]+/gu, ' ').slice(0, max);
 
-export async function runSessionStartHook(options: { cwd?: string; stateDir: string; gitState?: GitState; gitRoot?: (cwd: string) => Promise<string | null>; writeIndexMarker?: boolean; disableDetachedIndex?: boolean; budgetMs?: number }): Promise<string> {
-  const result = await runHookSafely(async () => {
+export async function runSessionStartHook(options: { cwd?: string; stateDir: string; gitState?: GitState; gitRoot?: (cwd: string) => Promise<string | null>; writeIndexMarker?: boolean; disableDetachedIndex?: boolean; budgetMs?: number; db?: Database.Database; repo?: { id: string; rootPath: string; name: string } }): Promise<string> {
+  const run = async (): Promise<string> => {
     const cwd = resolve(options.cwd ?? process.cwd());
     const root = await (options.gitRoot ?? hookGitRoot)(cwd);
     if (!root) return '';
-    const db = hookDatabase(options.stateDir);
+    const ownsDb = !options.db;
+    const db = options.db ?? hookDatabase(options.stateDir);
     try {
-      const repo = repoFor(db, root);
+      const repo = options.repo ?? repoFor(db, root);
       if (!repo) return '';
       const git = options.gitState ?? realGitState;
       const [status, head] = await Promise.all([git(root, 'status'), git(root, 'head')]);
@@ -147,8 +145,9 @@ export async function runSessionStartHook(options: { cwd?: string; stateDir: str
         lines.splice(lines.indexOf(first), 1);
       }
       return redactSafe(render());
-    } finally { db.close(); }
-  }, options.budgetMs, options.budgetMs, (error) => logHookFailure(options.stateDir, error));
+    } finally { if (ownsDb) db.close(); }
+  };
+  const result = await runHookSafely(run, options.budgetMs, options.budgetMs, (error) => logHookFailure(options.stateDir, error));
   return typeof result === 'string' ? result : '';
 }
 
@@ -166,13 +165,15 @@ export async function runCheckpointHook(options: { cwd?: string; stateDir: strin
       if (!status || typeof status === 'string') return;
       const headId = typeof head === 'string' ? head : '';
       const fingerprint = computeWorkingTreeFingerprint(status, headId, status.branch);
-      const previous = db.prepare('SELECT working_tree_fingerprint AS fingerprint, revision FROM checkpoints WHERE task_id = ? ORDER BY created_at DESC, rowid DESC LIMIT 1').get(task.id) as { fingerprint: string; revision: string | null } | undefined;
-      if (previous?.fingerprint === fingerprint && previous.revision === headId) return;
       const allChanged = [...new Set([...status.staged, ...status.unstaged, ...status.untracked])];
-      const verification = latestVerification(db, task.id);
       // A long-running session can touch thousands of files; the checkpoint keeps a bounded list and the true count.
       const details = redactSafe(JSON.stringify({ branch: status.branch, changedFiles: allChanged.slice(0, CHECKPOINT_FILE_CAP), changedCount: allChanged.length, lastCommit: headId }));
-      saveCheckpoint(db, { taskId: task.id, workingTreeFingerprint: fingerprint, revision: headId, objective: '', status: 'active', findings: [], decisions: [details], verification: verification ? [{ command: verification.command, result: verification.exitCode === 0 ? 'passed' : `failed (exit ${verification.exitCode})`, at: verification.ranAt }] : [], nextAction: '' });
+      saveHookCheckpoint(db, {
+        taskId: task.id,
+        workingTreeFingerprint: fingerprint,
+        revision: headId,
+        hookDecision: details,
+      });
     } finally { db.close(); }
   }, options.budgetMs, options.budgetMs, (error) => logHookFailure(options.stateDir, error));
 }
@@ -224,8 +225,23 @@ export async function readSettingsText(path: string): Promise<string | undefined
   try { return (await readFile(path, 'utf8')).replace(/^\uFEFF/, ''); }
   catch (error) { if ((error as NodeJS.ErrnoException).code === 'ENOENT') return undefined; throw error; }
 }
+async function assertConfinedProjectSettings(settingsPath: string, projectRoot: string): Promise<void> {
+  const info = await lstat(settingsPath).catch((error: NodeJS.ErrnoException) => (error.code === 'ENOENT' ? undefined : Promise.reject(error)));
+  if (info?.isSymbolicLink()) throw new Error(`Refusing to modify ${settingsPath}: symlinked project settings files are not followed.`);
+  const realRoot = await realpath(resolve(projectRoot));
+  const parent = dirname(resolve(settingsPath));
+  const parentInfo = await lstat(parent).catch((error: NodeJS.ErrnoException) => (error.code === 'ENOENT' ? undefined : Promise.reject(error)));
+  if (parentInfo?.isSymbolicLink()) throw new Error(`Refusing to modify ${settingsPath}: symlinked .claude directory inside a repository is not followed.`);
+  if (parentInfo) {
+    const rel = relative(realRoot, await realpath(parent));
+    if (rel.startsWith('..') || isAbsolute(rel)) throw new Error(`Refusing to modify ${settingsPath}: resolved path leaves repository ${realRoot}.`);
+  }
+}
+
 export async function installClaudeHooks(options: { projectRoot?: string; home?: string; global?: boolean; dryRun?: boolean; bin?: string; toolHints?: boolean } = {}) {
-  const path = options.global ? join(options.home ?? homedir(), '.claude', 'settings.json') : join(options.projectRoot ?? process.cwd(), '.claude', 'settings.json');
+  const projectRoot = options.projectRoot ?? process.cwd();
+  const path = options.global ? join(options.home ?? homedir(), '.claude', 'settings.json') : join(projectRoot, '.claude', 'settings.json');
+  if (!options.global) await assertConfinedProjectSettings(path, projectRoot);
   const before = await readSettingsText(path);
   const settings = before === undefined ? {} : JSON.parse(before) as Settings;
   const updated: Settings = { ...settings, hooks: { ...settings.hooks } };
@@ -242,7 +258,9 @@ export async function installClaudeHooks(options: { projectRoot?: string; home?:
 }
 
 export async function uninstallClaudeHooks(options: { projectRoot?: string; home?: string; global?: boolean; dryRun?: boolean } = {}) {
-  const path = options.global ? join(options.home ?? homedir(), '.claude', 'settings.json') : join(options.projectRoot ?? process.cwd(), '.claude', 'settings.json');
+  const projectRoot = options.projectRoot ?? process.cwd();
+  const path = options.global ? join(options.home ?? homedir(), '.claude', 'settings.json') : join(projectRoot, '.claude', 'settings.json');
+  if (!options.global) await assertConfinedProjectSettings(path, projectRoot);
   const before = await readSettingsText(path);
   if (before === undefined) return { path, modified: false };
   const settings = JSON.parse(before) as Settings;

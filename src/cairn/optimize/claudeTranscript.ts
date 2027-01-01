@@ -2,7 +2,7 @@
 // It parses only the fields the audit reports on; file content and tool output are measured
 // (lengths, truncated hashes) and never retained or emitted. Unknown shapes are skipped and
 // counted, so a host version change degrades to fewer observations instead of a false report.
-import { readdir, stat } from 'node:fs/promises';
+import { lstat, readdir } from 'node:fs/promises';
 import { createHash } from 'node:crypto';
 import { join } from 'node:path';
 import { fingerprint, identityKey, redactAndClip, redactPath, safeCommandLabel, LARGE_OUTPUT_CHARS, type LargeOutputObservation, type ReadObservation, type SearchObservation, type UsageTotals } from './observations.js';
@@ -154,6 +154,10 @@ export class ClaudeTranscript {
   constructor(readonly sessionId: string, readonly file: string, readonly project: string, readonly bytes: number) {}
 
   async read(): Promise<void> {
+    const info = await lstat(this.file);
+    if (!info.isFile() || info.isSymbolicLink()) {
+      throw new Error(`Refusing to read non-regular transcript file: ${this.file}`);
+    }
     // Lines over the cap are counted as malformed without being retained (see forEachLine).
     await forEachLine(this.file, MAX_LINE_CHARS, (line) => {
       if (line === null) { this.lines++; this.malformedLines++; }
@@ -402,10 +406,14 @@ export async function listClaudeProjects(home: string): Promise<ProjectListing[]
       for (const entry of entries.sort((a, b) => a.name.localeCompare(b.name))) {
         const relative = prefix ? `${prefix}/${entry.name}` : entry.name;
         if (entry.isDirectory()) sessions.push(...await walk(relative));
-        else if (entry.name.endsWith('.jsonl')) {
+        else if (entry.isFile() && !entry.isSymbolicLink() && entry.name.endsWith('.jsonl')) {
           const path = join(base, relative);
           let bytes: number | null = null;
-          try { bytes = (await stat(path)).size; } catch { bytes = null; }
+          try {
+            const info = await lstat(path);
+            if (!info.isFile() || info.isSymbolicLink()) continue;
+            bytes = info.size;
+          } catch { bytes = null; }
           sessions.push({ sessionId: entry.name.replace(/\.jsonl$/, ''), file: path, bytes });
         }
       }

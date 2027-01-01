@@ -8,7 +8,7 @@ Node 24 or newer.
 
 ```sh
 npm ci
-npm run check    # lint, typecheck, build, tests; CI runs this on Linux and Windows
+npm run check    # lint, typecheck, build, tests; CI runs this on Linux, macOS, and Windows
 ```
 
 Tests use `node --test` and live in `tests/cairn/`. They run the built CLI, so run `npm run build` before `npm test` when you change `src/`.

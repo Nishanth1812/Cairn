@@ -91,3 +91,21 @@ test('when tracked files cannot be counted, the message names the real cause', (
     assert.match(result.err, /git was not found on PATH/);
   } finally { fx.cleanup(); }
 });
+
+test('index patches a small change in place, and --force still rebuilds', () => {
+  const f = cliFixture('index-patch', { 'src/store.ts': 'export function get() {\n  return 1;\n}\n', 'src/caller.ts': 'export function useStore() {\n  return get();\n}\n' });
+  try {
+    const links = () => f.withDb((db) => db.prepare("SELECT COUNT(*) AS n FROM edges e JOIN symbols s ON s.id = e.target_symbol_id WHERE s.name = 'get'").get().n);
+    assert.equal(f.run(['repos', 'register', f.repo]).code, 0);
+    const first = f.json(['index']).data.generationId;
+    assert.equal(links(), 1);
+    f.write({ 'src/store.ts': 'export function get() {\n  return 2; // patchedMarker\n}\n' });
+    const patched = f.json(['index']).data;
+    assert.equal(patched.generationId, first);
+    assert.equal(patched.reusedFiles, patched.files - 1);
+    assert.match(f.run(['search', '--exact', 'patchedMarker']).out, /src\/store\.ts:2/);
+    assert.equal(links(), 1);
+    assert.notEqual(f.json(['index', '--force']).data.generationId, first);
+    assert.equal(links(), 1);
+  } finally { f.cleanup(); }
+});

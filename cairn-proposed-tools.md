@@ -1,5 +1,7 @@
 # Cairn — Proposed Developer Tools
 
+> **Planning proposal (not all tools are shipped).** Currently shipped commands in `cairn` are `context`, `optimize`, and `doctor` (plus `context verify` and `context search --refs`). Meter, Parallel, Map, Run, and Recall remain proposals until justified by measured gaps.
+
 Cairn is an open-source ecosystem of modular developer tools designed to improve coding workflows, reduce unnecessary AI/token costs, and make AI-assisted development more efficient. Each tool should work independently with its own CLI, while a unified Cairn CLI can bring them together later.
 
 ## 1. Cairn Context

@@ -10,7 +10,7 @@ test('npm package includes the Optimize bundle and privacy guide', () => {
   });
   assert.equal(packed.status, 0, packed.stderr);
   const files = JSON.parse(packed.stdout)[0].files.map(({ path }) => path);
-  for (const required of ['README.md', 'docs/optimize.md', 'bin/cairn.mjs', 'dist/optimize.js']) {
+  for (const required of ['README.md', 'CHANGELOG.md', 'SECURITY.md', 'docs/optimize.md', 'bin/cairn.mjs', 'dist/optimize.js']) {
     assert.ok(files.includes(required), `npm package must include ${required}`);
   }
 });
