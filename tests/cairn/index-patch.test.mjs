@@ -121,6 +121,37 @@ test('a patch finds every mention the full-text index must see: _, $, digits and
   }
 });
 
+test('a name beside an emoji newer than SQLite is linked the same by a patch and a full build', async () => {
+  const index = await patched({ ...filler, 'src/view.tsx': 'export function view() {\n  return <p>\u{1F9E0}init \u{201C}open\u{201D} run\u{2014}stop</p>;\n}\n' });
+  // `init` alone first: any other name the view mentions would get the view recomputed and hide a missed one.
+  index.write('src/init.ts', fn('init'));
+  await index.check('the name beside the emoji becomes defined');
+  index.write('src/more.ts', fn('open') + fn('run') + fn('stop'));
+  await index.check('the names beside punctuation become defined');
+  const linked = index.db.prepare('SELECT DISTINCT identifier FROM reference_sites ORDER BY identifier').pluck().all();
+  for (const name of ['open', 'run', 'stop']) assert.ok(linked.includes(name), `${name} beside long-established punctuation is still found`);
+});
+
+test('every character that ends a word also ends a full-text token', async () => {
+  const { WORD } = await loadSource('core/referenceSites.ts');
+  const db = new Database(':memory:');
+  db.exec("CREATE VIRTUAL TABLE t USING fts5(x, tokenize='porter unicode61 remove_diacritics 2'); CREATE VIRTUAL TABLE v USING fts5vocab(t, instance)");
+  const insert = db.prepare('INSERT INTO t(rowid, x) VALUES (?, ?)');
+  const separators = [];
+  db.transaction(() => {
+    for (let code = 0; code <= 0x10ffff; code++) {
+      if (code >= 0xd800 && code <= 0xdfff) continue;
+      const text = `zq${String.fromCodePoint(code)}xv`;
+      if (text.match(WORD).length !== 2) continue;
+      separators.push(code);
+      insert.run(code + 1, text);
+    }
+  })();
+  const split = new Set(db.prepare("SELECT doc FROM v WHERE term IN ('zq','xv') GROUP BY doc HAVING COUNT(DISTINCT term) = 2").pluck().all());
+  assert.deepEqual(separators.filter((code) => !split.has(code + 1)).map((code) => code.toString(16)), []);
+  db.close();
+});
+
 test('a patch equals a full build over random edit sequences', async () => {
   let seed = 1234;
   const random = (n) => { seed = (seed * 48271) % 2147483647; return seed % n; };

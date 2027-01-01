@@ -81,7 +81,7 @@ function scanReferences(db: Database.Database, repoId: string, name: string): Re
     WHERE f.repo_id = ? AND f.generation_id = ? AND f.language IN (${LANGUAGES})
       AND EXISTS (SELECT 1 FROM chunks c WHERE c.file_id = f.id AND (instr(c.safe_text, ?) > 0 OR (instr(c.safe_text, 'export') > 0 AND instr(c.safe_text, '*') > 0)))
   `).all(repoId, state.active_generation, name) as Array<{ id: number; path: string; language: string }>;
-  const getSymbols = db.prepare('SELECT name, kind, start_line AS startLine, end_line AS endLine FROM symbols WHERE file_id = ? ORDER BY start_line');
+  const getSymbols = db.prepare('SELECT name, kind, start_line AS startLine, end_line AS endLine FROM symbols WHERE file_id = ? ORDER BY start_line, id');
   const getChunks = db.prepare('SELECT start_line AS startLine, safe_text AS safeText FROM chunks WHERE file_id = ? ORDER BY start_line');
   const sites = files.flatMap((file) => referenceSites(getChunks.all(file.id) as Array<{ startLine: number; safeText: string }>, getSymbols.all(file.id) as Array<{ name: string; kind: string; startLine: number; endLine: number }>, file.language, new Set([name])).map((site) => ({ ...site, path: file.path })));
   return referenceHits(sites, targets);

@@ -37,10 +37,11 @@ function wildcardReexportSpecifier(sourceLine: string): string | undefined {
 }
 
 /**
- * A whole word of code. It takes in every character the full-text index keeps inside a token (letters, numbers, combining
- * marks, private use), so a name found by this is also a token there: a patch finds the files to recompute through the index.
+ * A whole word of code. A patch finds the files that mention a name through the full-text index, so every word boundary here
+ * must be one there too. SQLite's Unicode tables are old and glue newer emoji and symbols to the word beside them, so only
+ * ASCII and long-established punctuation end a word; every other character is part of it.
  */
-export const WORD = /[\p{L}\p{M}\p{N}\p{Co}_$]+/gu;
+export const WORD = /[^\x00-\x23\x25-\x2f\x3a-\x40\x5b-\x5e\x60\x7b-\x7f\u00a0-\u00a9\u00ab-\u00b1\u00b4\u00b6-\u00b8\u00bb\u00bf\u00d7\u00f7\u2000-\u2064\u2190-\u22ff\u2500-\u257f\u3000-\u3003\u3008-\u3011]+/gu;
 
 export function referenceSites(
   chunks: Array<{ startLine: number; safeText: string }>,
