@@ -18,7 +18,7 @@ export function getStats(db: Database.Database, since?: string) {
   const readsObserved = sum(['Read', 'Read-whole'], 'calls') > 0;
   return {
     // Native sweep counts only exist when the optional per-tool hook was enabled; zero is not evidence that no sweeps happened.
-    adoption: { percent: nativeCalls ? Math.round(100 * weftCalls / (weftCalls + nativeCalls)) : null, weftCalls, nativeCalls: nativeCalls || null, nativeCallsObserved: nativeCalls > 0 },
+    adoption: { percent: nativeCalls ? Math.round(100 * weftCalls / (weftCalls + nativeCalls)) : null, cairnCalls: weftCalls, weftCalls, nativeCalls: nativeCalls || null, nativeCallsObserved: nativeCalls > 0 },
     toolTokens: { calls: weftCalls, returned: sum(WEFT_TOOLS, 'returned') },
     promptHook: { injections: hook?.calls ?? 0, returned: hook?.returned ?? 0 },
     quality,

@@ -1,13 +1,14 @@
-import { existsSync } from 'node:fs';
 import { spawn } from 'node:child_process';
 import { randomUUID } from 'node:crypto';
 import { homedir, tmpdir } from 'node:os';
-import { basename, dirname, join, resolve } from 'node:path';
+import { basename, dirname, resolve } from 'node:path';
+import type Database from 'better-sqlite3';
 import { getUserPaths, normalizeCanonicalPath } from '../config/paths.js';
 import { loadConfig } from '../config/manager.js';
 import { CLI_BUSY_TIMEOUT_MS, openDatabase } from '../storage/db.js';
 import { migrate } from '../storage/migrator.js';
 import { runGit } from '../core/gitstate/gitRunner.js';
+import { findGitRootSync } from '../core/gitstate/gitRoot.js';
 import { shouldExcludePath } from '../core/security/paths.js';
 import { isExcludedArtifact } from '../indexer/walker.js';
 
@@ -23,10 +24,15 @@ function protectedDirectories(paths: ReturnType<typeof getUserPaths>, tempDir: s
   return [paths.state, paths.cache, paths.config, tempDir, ...system.filter((value): value is string => Boolean(value))].map((path) => resolve(path));
 }
 
-export async function ensureRepoOnboarded(cwd: string, options: { stateDir?: string; home?: string; cliPath?: string; spawnChild?: typeof spawn; spawnIndex?: boolean; allowProtected?: boolean; configPath?: string; tempDir?: string; busyTimeoutMs?: number } = {}) {
-  if (!(await loadConfig(options.configPath)).autoOnboard) return { onboarded: false, reason: 'disabled' };
-  let root = resolve(cwd);
-  while (!existsSync(join(root, '.git'))) { const parent = dirname(root); if (parent === root) return { onboarded: false, reason: 'not-git' }; root = parent; }
+export type EnsureRepoOnboardedResult =
+  | { onboarded: false; reason: 'disabled' | 'not-git' | 'protected' }
+  | { onboarded: false; reason: 'registered'; id: string; rootPath: string; name: string; db?: Database.Database }
+  | { onboarded: true; id: string; rootPath: string; name: string; db?: Database.Database };
+
+export async function ensureRepoOnboarded(cwd: string, options: { stateDir?: string; home?: string; cliPath?: string; spawnChild?: typeof spawn; spawnIndex?: boolean; allowProtected?: boolean; configPath?: string; tempDir?: string; busyTimeoutMs?: number; db?: Database.Database; keepDbOpen?: boolean } = {}): Promise<EnsureRepoOnboardedResult> {
+  if (!(await loadConfig(options.configPath)).autoOnboard) return { onboarded: false, reason: 'disabled' as const };
+  const root = findGitRootSync(cwd);
+  if (!root) return { onboarded: false, reason: 'not-git' as const };
   const home = resolve(options.home ?? homedir()), paths = getUserPaths();
   const normalize = (path: string) => resolve(path).replace(/\\/g, '/').toLowerCase().replace(/\/$/, '');
   const within = (path: string, base: string) => normalize(path) === normalize(base) || normalize(path).startsWith(`${normalize(base)}/`);
@@ -34,29 +40,38 @@ export async function ensureRepoOnboarded(cwd: string, options: { stateDir?: str
   const homePath = await normalizeCanonicalPath(home);
   const isHome = normalize(root) === normalize(home) || normalize(rootPath) === normalize(homePath);
   const protectedDirs = await Promise.all(protectedDirectories(paths, options.tempDir ?? tmpdir()).map(async (p) => [p, await normalizeCanonicalPath(p)] as const));
-  if (!options.allowProtected && (root === dirname(root) || isHome || protectedDirs.some(([raw, canonical]) => within(root, raw) || within(rootPath, raw) || within(rootPath, canonical)))) return { onboarded: false, reason: 'protected' };
+  if (!options.allowProtected && (root === dirname(root) || isHome || protectedDirs.some(([raw, canonical]) => within(root, raw) || within(rootPath, raw) || within(rootPath, canonical)))) return { onboarded: false, reason: 'protected' as const };
   const stateDir = options.stateDir ?? paths.state;
-  const db = openDatabase(stateDir, { busyTimeoutMs: options.busyTimeoutMs ?? CLI_BUSY_TIMEOUT_MS });
+  const ownsDb = !options.db;
+  const db = options.db ?? openDatabase(stateDir, { busyTimeoutMs: options.busyTimeoutMs ?? CLI_BUSY_TIMEOUT_MS });
+  let transferDb = false;
   try {
-    migrate(db, undefined, { vacuum: false });
-    const find = () => db.prepare('SELECT id FROM repositories WHERE lower(root_path) = lower(?)').get(rootPath) as { id: string } | undefined;
+    if (ownsDb) migrate(db, undefined, { vacuum: false });
+    const find = () => db.prepare('SELECT id, root_path AS rootPath, display_name AS name FROM repositories WHERE lower(root_path) = lower(?)').get(rootPath) as { id: string; rootPath: string; name: string } | undefined;
     // Most session starts find the repo already registered: answer that without queueing behind an indexer for the write lock.
     const known = find();
-    if (known) return { onboarded: false, reason: 'registered', id: known.id };
+    if (known) {
+      transferDb = Boolean(ownsDb && options.keepDbOpen);
+      return { onboarded: false, reason: 'registered' as const, id: known.id, rootPath: known.rootPath, name: known.name, ...(transferDb ? { db } : {}) };
+    }
     const registration = db.transaction(() => {
       const existing = find();
-      if (existing) return { id: existing.id, created: false };
+      if (existing) return { id: existing.id, name: existing.name, created: false };
       const id = randomUUID(), now = new Date().toISOString(), taken = db.prepare('SELECT 1 FROM repositories WHERE display_name = ?');
       let name = basename(rootPath);
       for (let n = 2; taken.get(name); n++) name = `${basename(rootPath)}-${n}`;
       db.prepare('INSERT INTO repositories (id, root_path, display_name, created_at, last_seen_at) VALUES (?, ?, ?, ?, ?)').run(id, rootPath, name, now, now);
-      return { id, created: true };
+      return { id, name, created: true };
     }).immediate();
-    if (!registration.created) return { onboarded: false, reason: 'registered', id: registration.id };
+    if (!registration.created) {
+      transferDb = Boolean(ownsDb && options.keepDbOpen);
+      return { onboarded: false, reason: 'registered' as const, id: registration.id, rootPath, name: registration.name, ...(transferDb ? { db } : {}) };
+    }
     const cli = options.cliPath ?? process.argv[1];
     if (cli && options.spawnIndex !== false) (options.spawnChild ?? spawn)(process.execPath, [cli, 'index', registration.id], { detached: true, stdio: 'ignore', windowsHide: true }).unref();
-    return { onboarded: true, id: registration.id, rootPath };
-  } finally { db.close(); }
+    transferDb = Boolean(ownsDb && options.keepDbOpen);
+    return { onboarded: true, id: registration.id, rootPath, name: registration.name, ...(transferDb ? { db } : {}) };
+  } finally { if (ownsDb && !transferDb) db.close(); }
 }
 
 /** Checks whether a repository's indexable file count stays within `maxTrackedFiles` (counting both tracked and untracked files). */

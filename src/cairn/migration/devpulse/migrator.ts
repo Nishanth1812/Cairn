@@ -7,7 +7,7 @@ import { getUserPaths } from '../../config/paths.js';
 import { writeAtomic } from '../../core/atomicWrite.js';
 import { redactSafe } from '../../core/security/redactor.js';
 import { saveCheckpoint } from '../../memory/taskManager.js';
-import { openDatabase } from '../../storage/db.js';
+import { databasePath, openDatabase } from '../../storage/db.js';
 import { migrate } from '../../storage/migrator.js';
 
 export interface MigrationReport {
@@ -212,7 +212,7 @@ export async function migrateDevPulse(options: { sourcePath?: string; dryRun?: b
   }
 
   const paths = getUserPaths();
-  const dbPath = join(paths.state, 'weft.db');
+  const dbPath = databasePath(paths.state);
   const db = dryRun
     ? (await stat(dbPath).then(() => new Database(dbPath, { readonly: true, fileMustExist: true }), () => { const memory = new Database(':memory:'); migrate(memory); return memory; }))
     : openDatabase(paths.state);

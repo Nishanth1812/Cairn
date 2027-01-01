@@ -48,6 +48,81 @@ Verify: cairn context verify [--timeout <seconds>] -- <command> runs a check and
 
 Global flags: --json --quiet --verbose --help --version`;
 
+const COMMAND_HELP: Record<string, string> = {
+  doctor: `cairn doctor — verify Cairn installation, database integrity, and harness setup
+
+Usage: cairn doctor [--json] [--repair --yes]
+
+Options:
+  --repair --yes   Move a damaged SQLite database aside (.corrupt-*) and create a fresh one
+  --json           Emit machine-readable JSON output`,
+  setup: `cairn context setup — install or remove global managed instructions and optional hooks
+
+Usage: cairn context setup [options]
+
+Options:
+  --harness <list>  Comma-separated: claude-code,codex,opencode,t3 (default: claude-code,codex,opencode)
+  --hooks           Install Claude Code lifecycle hooks (SessionStart, UserPromptSubmit, Stop, PreCompact)
+  --tool-hints      Also install the advisory PreToolUse hint (implies --hooks)
+  --uninstall       Remove managed instruction blocks and Cairn hooks (keeps state database; turns autoOnboard off)
+  --dry-run         Show what would change without writing files`,
+  clean: `cairn context clean — remove stale index generations and old telemetry
+
+Usage: cairn context clean [--scope indexes|all] [--dry-run] [--yes] [--force]
+
+Options:
+  --scope <scope>   indexes (default) or all (also prunes expired telemetry and state files)
+  --dry-run         Report how many rows would be removed without deleting
+  --yes             Confirm deletion (required without --dry-run)
+  --force           Force a full SQLite VACUUM even when freelist space is small`,
+  search: `cairn context search — search indexed code by relevance, exact text, regex, kind, or references
+
+Usage: cairn context search "<query>" [repo] [options]
+
+Options:
+  --exact           List every case-insensitive literal match (file:line)
+  --regex           List every regex match (file:line); 5 s timeout guard
+  --path <part>     Narrow --exact or --regex results to matching paths
+  --kind <kind>     List definitions (function|class|interface|type|method|variable; use "*" for all)
+  --refs <symbol>   List import, re-export, call, and module-level usage sites (case-insensitive)
+  --repo <name>     Target a specific registered repository
+  --limit <n>       Cap number of results
+  --budget <n>      Cap returned tokens`,
+  verify: `cairn context verify — run a verification command and attach its redacted output to the active task
+
+Usage: cairn context verify [--suggest] [--task <id>] [--timeout <seconds>] -- <command>
+
+Options:
+  --suggest          Suggest test/lint commands for the current working tree changes
+  --task <id>        Attach result to a specific task (defaults to latest active task)
+  --timeout <sec>    Kill command after <sec> seconds (default: 120)`,
+  task: `cairn context task — track task checkpoints across sessions
+
+Usage: cairn context task start <title> [--repo <name>]
+       cairn context task checkpoint <id>
+       cairn context task resume <id>`,
+  repos: `cairn context repos — manage registered repositories
+
+Usage: cairn context repos register [path] [--name <name>]
+       cairn context repos unregister <repo>
+       cairn context repos list
+       cairn context repos status [repo]
+       cairn context repos fuzzy <query>`,
+  onboard: `cairn context onboard — register, index, and write repository instruction files
+
+Usage: cairn context onboard [path] [--harness claude-code,codex,opencode,t3]`,
+  instructions: `cairn context instructions — sync or check repo CLAUDE.md and AGENTS.md managed blocks
+
+Usage: cairn context instructions sync [--dry-run]
+       cairn context instructions check`,
+  hooks: `cairn context hooks — install or uninstall Claude Code hooks directly
+
+Usage: cairn context hooks install [--global] [--tool-hints] [--portable] [--dry-run]
+       cairn context hooks uninstall [--global] [--dry-run]`,
+};
+
+const SETUP_DOCTOR_GROUPS = new Set(['init', 'setup', 'auto', 'doctor', 'hooks', 'onboard', 'instructions']);
+
 const COMMANDS = new Set(['init', 'setup', 'auto', 'doctor', 'hook', 'hooks', 'onboard', 'instructions', 'repos', 'index', 'search', 'context', 'task', 'checkpoint', 'intent', 'health', 'portfolio', 'verify', 'feedback', 'stats', 'bench', 'clean', 'migrate', 'help']);
 
 function parseGlobal(args: string[]): { args: string[]; json: boolean; quiet: boolean; verbose: boolean } {
@@ -86,20 +161,29 @@ export async function runCli(argv = process.argv.slice(2), io: CliIo = { stdout:
   const command = commandName(options);
   let result: CliResult;
   if (options.includes('--version')) result = { code: 0, data: { version: packageVersion() } };
-  else if (options.includes('--help') || args.length === 0 || args[0] === 'help') result = { code: 0, data: HELP };
+  else if (options.includes('--help') || options.includes('-h') || args.length === 0 || args[0] === 'help') {
+    const topic = args[0] === 'help' ? args[1] : args.find((arg) => !arg.startsWith('-'));
+    result = { code: 0, data: (topic && COMMAND_HELP[topic]) || HELP };
+  }
   else if (args[0] === 'hook') result = await (await import('./hookCommand.js')).runHookCommand(args[1]);
   else {
     try {
-      const commands = await import('./commands/index.js');
+      const group = args[0];
+      const isContextVerify = group === 'context' && args[1] === 'verify' && (args.includes('--') || args.includes('--suggest'));
+      const run = (group === 'search' || group === 'context') && !isContextVerify
+        ? (await import('./commands/lookup.js')).runLookupCommand
+        : group && SETUP_DOCTOR_GROUPS.has(group)
+          ? (await import('./commands/doctor.js')).runSetupDoctorCommand
+          : (await import('./commands/manage.js')).runManageCommand;
       const boot = Number(process.env.CAIRN_TIMING_BOOT);
       if (process.env.CAIRN_TIMING === '1' && Number.isFinite(boot)) io.stderr(`CAIRN_TIMING module_load=${Math.max(0, performance.now() - boot).toFixed(1)}ms\n`);
-      result = await commands.runCommand(args, !parsed.json);
+      result = await run(isContextVerify ? ['verify', ...args.slice(2)] : args, !parsed.json);
     }
     catch (error) {
       const reportedError = isStorageError(error) ? storageFailure(getUserPaths().state, error, 64 * 1024 * 1024) : error;
       const message = redactSafe(parsed.verbose && reportedError instanceof Error && !isStorageError(reportedError) ? reportedError.stack ?? reportedError.message : reportedError instanceof Error ? reportedError.message : String(reportedError));
       const explicitCode = Number((reportedError as { exitCode?: number }).exitCode);
-      const code = explicitCode || (/migration checksum mismatch|integrity violation|database disk image is malformed/i.test(message) ? 6 : 1);
+      const code = explicitCode || (/integrity violation|database disk image is malformed|schema version .* is newer|unknown migration version/i.test(message) ? 6 : 1);
       result = { code, status: code === 2 ? 'invalid_arguments' : code === 3 ? 'missing_resource' : code === 5 ? 'cancelled' : code === 6 ? 'integrity_violation' : 'error', errors: [message] };
     }
   }

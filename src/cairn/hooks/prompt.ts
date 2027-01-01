@@ -1,8 +1,8 @@
 import { stat } from 'node:fs/promises';
 import { existsSync } from 'node:fs';
-import { isAbsolute, join, relative, resolve, sep } from 'node:path';
+import { isAbsolute, relative, resolve, sep } from 'node:path';
 import type Database from 'better-sqlite3';
-import { HOOK_BUSY_TIMEOUT_MS, openDatabase } from '../storage/db.js';
+import { databasePath, HOOK_BUSY_TIMEOUT_MS, openDatabase } from '../storage/db.js';
 import { hookDatabase, hookGitRoot, logHookFailure, plain, repoFor } from './claude.js';
 import { estimateTokens } from '../core/estimate/tokenEstimator.js';
 import { redactSafe } from '../core/security/redactor.js';
@@ -33,7 +33,7 @@ export async function runPromptHook(options: { cwd?: string; stateDir: string; p
   if (!identifiers.length && !files.length && !words.length) return '';
   const root = await hookGitRoot(resolve(options.cwd ?? process.cwd()));
   if (!root) return '';
-  if (!existsSync(join(options.stateDir, 'weft.db'))) return '';
+  if (!existsSync(databasePath(options.stateDir))) return '';
   const started = Date.now();
   // Lookups only read: a read-only connection never waits for the indexer's write lock.
   const db = openDatabase(options.stateDir, { readonly: true, busyTimeoutMs: HOOK_BUSY_TIMEOUT_MS });
@@ -192,7 +192,7 @@ export async function runReadNudge(options: { cwd?: string; stateDir: string; fi
   if (!lookup || !root) return '';
   const sweep = SWEEP_TOOLS.includes(lookup);
   const stateDir = options.stateDir;
-  if (!sweep && !existsSync(join(stateDir, 'weft.db'))) return '';
+  if (!sweep && !existsSync(databasePath(stateDir))) return '';
   const broad = sweep && await isBroadSweep({ cwd, tool: options.tool, command, filePath: options.filePath, ranged: options.ranged, path: options.path, pattern: options.pattern }, root, whole);
   // Where a Read landed, relative to the repo, so stats can tell whether the agent read a file a lookup returned.
   const relativeRead = options.tool === 'Read' && options.filePath ? relative(root, resolve(cwd, options.filePath)).split(sep).join('/') : '';

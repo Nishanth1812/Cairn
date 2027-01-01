@@ -1,9 +1,9 @@
-import { existsSync, realpathSync } from 'node:fs';
+import { existsSync } from 'node:fs';
 import { appendFile, mkdir, readFile, rename, stat, writeFile } from 'node:fs/promises';
 import { spawn } from 'node:child_process';
 import { createHash } from 'node:crypto';
 import { homedir } from 'node:os';
-import { dirname, join, resolve } from 'node:path';
+import { join, resolve } from 'node:path';
 import { getUserPaths } from '../config/paths.js';
 import { writeAtomic } from '../core/atomicWrite.js';
 import { HOOK_BUSY_TIMEOUT_MS, openDatabase } from '../storage/db.js';
@@ -11,6 +11,7 @@ import { CHECKPOINT_FILE_CAP } from '../storage/maintenance.js';
 import { migrate } from '../storage/migrator.js';
 import { latestVerification, mergeHookDecisions, resumeTask, saveCheckpoint } from '../memory/taskManager.js';
 import { runGit, type WorkingTreeStatus } from '../core/gitstate/gitRunner.js';
+import { canonicalizePathSync, findGitRootSync } from '../core/gitstate/gitRoot.js';
 import { computeWorkingTreeFingerprint } from '../core/fingerprint/hasher.js';
 import { estimateTokens } from '../core/estimate/tokenEstimator.js';
 import { redactSafe } from '../core/security/redactor.js';
@@ -22,10 +23,7 @@ const EVENTS = ['SessionStart', 'UserPromptSubmit', 'PreToolUse', 'Stop', 'PreCo
 type Event = typeof EVENTS[number];
 type GitState = (root: string, kind: 'status' | 'head') => Promise<WorkingTreeStatus | string | null>;
 export async function hookGitRoot(cwd: string): Promise<string | null> {
-  for (let dir = resolve(cwd); ; dir = dirname(dir)) {
-    if (existsSync(join(dir, '.git'))) return dir;
-    if (dirname(dir) === dir) return null;
-  }
+  return findGitRootSync(cwd);
 }
 // One `git status` spawn (~100ms on Windows) yields branch, HEAD and changes; memoised per root so status+head share it.
 const realGitState: GitState = (() => {
@@ -33,7 +31,7 @@ const realGitState: GitState = (() => {
   const load = (root: string) => {
     let hit = cache.get(root);
     if (!hit) {
-      hit = runGit(root, ['status', '--porcelain=v2', '--branch', '-z', '--untracked-files=all'], { timeoutMs: 1500 }).then((result) => {
+      hit = runGit(root, ['status', '--porcelain=v2', '--branch', '-z', '--untracked-files=all', '--ignore-submodules=dirty'], { timeoutMs: 1500 }).then((result) => {
         if (result.exitCode !== 0) return null;
         const staged: string[] = [], unstaged: string[] = [], untracked: string[] = [];
         let branch = 'HEAD', head: string | null = null;
@@ -58,15 +56,7 @@ const realGitState: GitState = (() => {
   };
   return async (root, kind) => { const state = await load(root); return kind === 'head' ? state?.head ?? null : state?.status ?? null; };
 })();
-const samePath = (a: string, b: string) => resolve(a).replace(/\\/g, '/').toLowerCase() === resolve(b).replace(/\\/g, '/').toLowerCase();
-const canonicalPath = (path: string): string => {
-  const resolved = resolve(path);
-  try {
-    return (realpathSync as typeof realpathSync & { native?: (path: string) => string }).native?.(resolved) ?? realpathSync(resolved);
-  } catch {
-    return resolved;
-  }
-};
+const normPath = (p: string) => resolve(p).replace(/\\/g, '/').toLowerCase();
 
 // Starts the memoised git call now so it runs while the caller opens the database and checks onboarding.
 export function prefetchGitState(cwd: string, stateDir?: string): void {
@@ -80,12 +70,10 @@ export function hookDatabase(stateDir: string): Database.Database {
   catch (error) { db.close(); throw error; }
 }
 export function repoFor(db: Database.Database, cwd: string) {
-  const canonical = canonicalPath(cwd);
-  return db.prepare('SELECT id, root_path AS rootPath, display_name AS name FROM repositories').all()
-    .find((repo) => {
-      const rootPath = (repo as { rootPath: string }).rootPath;
-      return samePath(rootPath, cwd) || samePath(rootPath, canonical);
-    }) as { id: string; rootPath: string; name: string } | undefined;
+  const raw = normPath(cwd);
+  const canonical = normPath(canonicalizePathSync(cwd));
+  return db.prepare('SELECT id, root_path AS rootPath, display_name AS name FROM repositories WHERE lower(root_path) = ? OR lower(root_path) = ? LIMIT 1')
+    .get(raw, canonical) as { id: string; rootPath: string; name: string } | undefined;
 }
 function latestTask(db: Database.Database, repoId: string) {
   return db.prepare("SELECT id, title FROM tasks WHERE repo_id = ? AND status = 'active' ORDER BY updated_at DESC LIMIT 1").get(repoId) as { id: string; title: string } | undefined;
@@ -98,14 +86,15 @@ const CONTEXT_TOKEN_BUDGET = 400;
 /** Repo-controlled text goes into the agent's context: control characters and line breaks become a space, and the length is capped. */
 export const plain = (text: string, max: number): string => text.replace(/[\p{Cc}\u2028\u2029]+/gu, ' ').slice(0, max);
 
-export async function runSessionStartHook(options: { cwd?: string; stateDir: string; gitState?: GitState; gitRoot?: (cwd: string) => Promise<string | null>; writeIndexMarker?: boolean; disableDetachedIndex?: boolean; budgetMs?: number }): Promise<string> {
-  const result = await runHookSafely(async () => {
+export async function runSessionStartHook(options: { cwd?: string; stateDir: string; gitState?: GitState; gitRoot?: (cwd: string) => Promise<string | null>; writeIndexMarker?: boolean; disableDetachedIndex?: boolean; budgetMs?: number; db?: Database.Database; repo?: { id: string; rootPath: string; name: string } }): Promise<string> {
+  const run = async (): Promise<string> => {
     const cwd = resolve(options.cwd ?? process.cwd());
     const root = await (options.gitRoot ?? hookGitRoot)(cwd);
     if (!root) return '';
-    const db = hookDatabase(options.stateDir);
+    const ownsDb = !options.db;
+    const db = options.db ?? hookDatabase(options.stateDir);
     try {
-      const repo = repoFor(db, root);
+      const repo = options.repo ?? repoFor(db, root);
       if (!repo) return '';
       const git = options.gitState ?? realGitState;
       const [status, head] = await Promise.all([git(root, 'status'), git(root, 'head')]);
@@ -147,8 +136,9 @@ export async function runSessionStartHook(options: { cwd?: string; stateDir: str
         lines.splice(lines.indexOf(first), 1);
       }
       return redactSafe(render());
-    } finally { db.close(); }
-  }, options.budgetMs, options.budgetMs, (error) => logHookFailure(options.stateDir, error));
+    } finally { if (ownsDb) db.close(); }
+  };
+  const result = await runHookSafely(run, options.budgetMs, options.budgetMs, (error) => logHookFailure(options.stateDir, error));
   return typeof result === 'string' ? result : '';
 }
 

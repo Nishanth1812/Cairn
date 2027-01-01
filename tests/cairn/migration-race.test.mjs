@@ -49,6 +49,10 @@ test('an applied migration whose text changed is a warning, not a lockout', () =
   const result = spawnSync('node', ['--no-warnings', BIN, 'repos', 'list'], { env, encoding: 'utf8' });
   assert.equal(result.status, 0, result.stderr);
   assert.match(result.stderr, /migration 11 text differs from the one applied/);
+  const jsonResult = spawnSync('node', ['--no-warnings', BIN, 'repos', 'list', '--json'], { env, encoding: 'utf8' });
+  assert.equal(jsonResult.status, 0, jsonResult.stderr);
+  const envelope = JSON.parse(jsonResult.stdout);
+  assert.ok(envelope.warnings.some((w) => /migration 11 text differs from the one applied/.test(w)), JSON.stringify(envelope.warnings));
 });
 
 test('a database written by a newer Cairn Context still refuses to run', () => {

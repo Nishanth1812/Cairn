@@ -1,16 +1,12 @@
 import { existsSync } from 'node:fs';
-import { delimiter, join } from 'node:path';
+import { join } from 'node:path';
+import { commandOnPath } from '../core/env.js';
 import { readSettingsText } from '../hooks/claude.js';
 import { CLAUDE_CODE_GUIDELINES } from './claude-code/index.js';
 import { CODEX_GUIDELINES } from './codex/index.js';
 import { checkInstructions } from './instructions.js';
 
-export type IntegrationCheck = { id: string; status: 'installed' | 'missing' | 'stale' | 'conflict'; detail?: string; fix?: string };
-
-function commandOnPath(command: string): boolean {
-  const extensions = process.platform === 'win32' ? (process.env.PATHEXT ?? '.EXE;.CMD;.BAT').split(';') : [''];
-  return (process.env.PATH ?? '').split(delimiter).some((dir) => extensions.some((extension) => existsSync(join(dir, `${command}${extension}`))));
-}
+export type IntegrationCheck = { id: string; status: 'installed' | 'missing' | 'stale' | 'conflict'; detail?: string; fix?: string; required?: boolean };
 
 // A missing settings file is healthy; one that cannot be parsed is not. The parser's message is left out: it quotes the file.
 async function jsonFile(path: string): Promise<{ settings?: Record<string, unknown>; problem?: string }> {
@@ -71,13 +67,16 @@ export async function checkIntegrations(home: string): Promise<IntegrationCheck[
     checkInstructions(join(home, '.codex', 'AGENTS.md'), CODEX_GUIDELINES),
     checkInstructions(join(home, '.config', 'opencode', 'AGENTS.md'), CODEX_GUIDELINES),
   ]);
+  const harnessDirs = [join(home, '.claude'), join(home, '.codex'), join(home, '.config', 'opencode')];
+  const anyInstalled = instructionChecks.some((result) => result.matches);
   const instructions: IntegrationCheck[] = instructionChecks.map((result, index) => {
     const id = ['claude-code instructions', 'codex instructions', 'opencode instructions'][index]!;
+    const required = index === 0 ? (!anyInstalled || existsSync(harnessDirs[0]!)) : existsSync(harnessDirs[index]!);
     // setup refuses a file with damaged markers, so suggesting it would only fail: the file needs a hand edit.
-    if (result.damaged) return { id, status: 'conflict', detail: result.diff, fix: 'keep one BEGIN and one END marker in that file, or remove both' };
+    if (result.damaged) return { id, status: 'conflict', detail: result.diff, fix: 'keep one BEGIN and one END marker in that file, or remove both', required: true };
     // Claude setup without --hooks uninstalls them, so its fix must carry the flags for whatever is installed.
     const fix = index === 0 && configuredHook ? hookFix : `cairn context setup --harness ${['claude-code', 'codex', 'opencode'][index]!}`;
-    return { id, status: result.matches ? 'installed' : 'missing', ...(!result.matches ? { fix } : {}) };
+    return { id, status: result.matches ? 'installed' : 'missing', ...(!result.matches ? { fix } : {}), ...(required ? { required: true } : {}) };
   });
   // Hooks are opt-in: no hooks is a normal, healthy install. The status stays `installed`; the detail says what the opt-in adds.
   const hooks: IntegrationCheck = problem ? { id: 'claude-code hooks', status: 'conflict', detail: problem, fix: 'repair that file, then run cairn context doctor again' }
