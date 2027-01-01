@@ -5,13 +5,14 @@
 // plus in-repo CLAUDE.md -> AGENTS.md symlink tolerance and project .claude/settings.json symlink refusal.
 import assert from 'node:assert/strict';
 import { execFileSync, spawnSync } from 'node:child_process';
-import { copyFileSync, existsSync, mkdirSync, mkdtempSync, readFileSync, rmSync, symlinkSync, writeFileSync } from 'node:fs';
+import { copyFileSync, existsSync, mkdirSync, mkdtempSync, readFileSync, renameSync, rmSync, symlinkSync, utimesSync, writeFileSync } from 'node:fs';
 import { tmpdir } from 'node:os';
 import { dirname, join, resolve } from 'node:path';
 import { test } from 'node:test';
 import Database from 'better-sqlite3';
 import { cliFixture } from './cliFixture.mjs';
 import { isolatedHome } from './isolatedHome.mjs';
+import { stateDbPath } from './stateDb.mjs';
 
 const BIN = resolve('bin/cairn.mjs');
 const git = (cwd, ...args) => execFileSync('git', ['-c', 'user.name=t', '-c', 'user.email=t@t', '-c', 'core.autocrlf=false', ...args], { cwd, encoding: 'utf8', stdio: ['ignore', 'pipe', 'pipe'] });
@@ -295,4 +296,87 @@ test('doctor accepts CRLF line endings inside current instruction files', () => 
     const parsed = JSON.parse(doc.stdout);
     assert.equal(parsed.data.integrations.find((i) => i.id === 'claude-code instructions').status, 'installed');
   } finally { remove(); }
+});
+
+test('warm lookup does not fail or stall when git config changed while another process holds the SQLite write lock', () => {
+  const fx = cliFixture('warm-lookup-db-lock', { 'src/a.js': 'export function lockedLookupNeedle() { return 42; }\n' });
+  const dbPath = stateDbPath(fx.home);
+  let holder;
+  try {
+    fx.git('add', '-A');
+    fx.git('commit', '-q', '-m', 'init');
+    fx.json(['repos', 'register', fx.repo]);
+    fx.json(['index']);
+    // Touch .git/config into the future so refreshIndexLocked sees a config mtime change.
+    const future = new Date(Date.now() + 10_000);
+    utimesSync(join(fx.repo, '.git', 'config'), future, future);
+
+    // Hold a SQLite write lock in this process while running a read-only warm lookup in a child process.
+    holder = new Database(dbPath);
+    holder.exec('BEGIN IMMEDIATE');
+    const started = Date.now();
+    const res = fx.run(['search', 'lockedLookupNeedle', '--exact', '--json']);
+    const elapsedMs = Date.now() - started;
+    assert.equal(res.code, 0, `warm lookup must not fail when DB write lock is held: ${res.err}`);
+    assert.equal(JSON.parse(res.out).data.length, 1);
+    // recordToolCall waits up to its 5s busy_timeout before degrading; cacheExcludeMetaBestEffort uses busy_timeout=0 so total stays well below two 5s waits.
+    assert.ok(elapsedMs < 8500, `warm lookup stalled ${elapsedMs}ms waiting on best-effort cache write`);
+  } finally {
+    try { holder?.exec('ROLLBACK'); } catch { /* ignore */ }
+    try { holder?.close(); } catch { /* ignore */ }
+    fx.cleanup();
+  }
+});
+
+test('deleting global git config invalidates cached global excludes on next warm lookup', () => {
+  const { home, cli, remove } = isolatedHome('delete-gitconfig-exclude');
+  try {
+    const repo = join(home, 'repo');
+    mkdirSync(repo, { recursive: true });
+    git(repo, 'init', '-q', '-b', 'main');
+    writeFileSync(join(repo, 'keep.js'), 'export const keep = 1;\n');
+    writeFileSync(join(repo, 'secret-note.tmp'), 'export function previouslyExcludedNeedle() { return 9; }\n');
+    const globalIgnore = join(home, 'custom.ignore');
+    writeFileSync(globalIgnore, '*.tmp\n');
+    const gitconfig = join(home, '.gitconfig');
+    writeFileSync(gitconfig, `[core]\n\texcludesFile = ${globalIgnore.replace(/\\/g, '/')}\n`);
+
+    assert.equal(cli(['init']).status, 0);
+    assert.equal(cli(['hook', 'maintenance']).status, 0);
+    assert.equal(cli(['repos', 'register', repo]).status, 0);
+    assert.equal(cli(['index'], { cwd: repo }).status, 0);
+    assert.equal(JSON.parse(cli(['search', 'previouslyExcludedNeedle', '--exact', '--json'], { cwd: repo }).stdout).data.length, 0);
+
+    // Deleting ~/.gitconfig removes core.excludesFile; next warm lookup must reindex and expose secret-note.tmp.
+    rmSync(gitconfig, { force: true });
+    const after = JSON.parse(cli(['search', 'previouslyExcludedNeedle', '--exact', '--json'], { cwd: repo }).stdout);
+    assert.equal(after.data.length, 1, 'deleting ~/.gitconfig must trigger exclude refresh');
+  } finally { remove(); }
+});
+
+test('a junction or symlink .git still indexes tracked files inside ignored folders', (t) => {
+  const fx = cliFixture('junction-dot-git', {
+    '.gitignore': 'gen/\n',
+    'src/app.js': 'export const app = 1;\n',
+    'gen/keep.js': 'export function junctionTrackedNeedle() { return 5; }\n',
+  });
+  const movedGit = join(fx.root, 'real-dotgit');
+  try {
+    fx.git('add', '.gitignore', 'src/app.js');
+    fx.git('add', '-f', 'gen/keep.js');
+    fx.git('commit', '-q', '-m', 'force-add ignored file');
+    renameSync(join(fx.repo, '.git'), movedGit);
+    try {
+      symlinkSync(movedGit, join(fx.repo, '.git'), process.platform === 'win32' ? 'junction' : 'dir');
+    } catch (error) {
+      if (error.code === 'EPERM') { t.skip('directory symlink/junction not permitted'); return; }
+      throw error;
+    }
+    fx.json(['repos', 'register', fx.repo]);
+    fx.json(['index']);
+    assert.equal(fx.json(['search', 'junctionTrackedNeedle', '--exact']).data.length, 1);
+  } finally {
+    try { rmSync(join(fx.repo, '.git'), { force: true }); } catch { /* remove junction first */ }
+    fx.cleanup();
+  }
 });

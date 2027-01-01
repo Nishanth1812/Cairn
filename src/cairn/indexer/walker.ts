@@ -1,3 +1,4 @@
+import { statSync } from 'node:fs';
 import { lstat, readdir, readFile, stat } from 'node:fs/promises';
 import { homedir } from 'node:os';
 import { extname, isAbsolute, join, relative, resolve, sep } from 'node:path';
@@ -128,7 +129,8 @@ async function readIgnoreLines(filePath: string, allowSymlink = false): Promise<
 /** Resolves the git common directory (`.git` or worktree commondir) without spawning git. */
 async function gitCommonDir(repoRoot: string): Promise<string | null> {
   const dotGit = join(repoRoot, '.git');
-  const info = await lstat(dotGit).catch(() => null);
+  // Follow a symlinked or junction `.git` directory/file, matching git itself.
+  const info = await stat(dotGit).catch(() => null);
   if (!info) return null;
   if (info.isDirectory()) return dotGit;
   if (!info.isFile()) return null;
@@ -168,6 +170,30 @@ export async function gitConfigFiles(repoRoot: string): Promise<string[]> {
   return files;
 }
 
+export function statSigSync(path: string | null): string {
+  if (!path) return 'none';
+  try {
+    const info = statSync(path);
+    return `${Math.round(info.mtimeMs)}:${info.size}`;
+  } catch {
+    return 'missing';
+  }
+}
+
+export interface ExcludeMetadata {
+  globalPath: string | null;
+  configSig: string;
+  fileSig: string;
+}
+
+export function computeExcludeFileSig(infoExclude: string | null, globalExclude: string | null): string {
+  return [statSigSync(infoExclude), statSigSync(globalExclude), statSigSync(defaultGlobalIgnorePath())].join('|');
+}
+
+export function computeConfigSig(configFiles: readonly string[]): string {
+  return configFiles.map((file) => statSigSync(file)).join('|');
+}
+
 export async function globalExcludesPath(repoRoot: string): Promise<string | null> {
   const result = await runGit(repoRoot, ['config', '--path', '--get', 'core.excludesFile'], { timeoutMs: 2000 }).catch(() => null);
   if (result && result.exitCode === 0) {
@@ -202,15 +228,20 @@ async function trackedGitPaths(repoRoot: string): Promise<{ files: Set<string>; 
  * Walk the repository. Returns every indexable file; files skipped on purpose come back with `skipped` set.
  * `onWarning` counts genuine I/O failures only: a failed warning blocks the fast paths, so skips must never count.
  */
-export async function walkRepository(repoRoot: string, previous: Map<string, PreviousFile> = new Map(), onWarning: () => void = () => undefined, onDirectory?: (snapshot: DirectorySnapshot) => void, onGlobalExclude?: (path: string | null) => void): Promise<CandidateFile[]> {
+export async function walkRepository(repoRoot: string, previous: Map<string, PreviousFile> = new Map(), onWarning: () => void = () => undefined, onDirectory?: (snapshot: DirectorySnapshot) => void, onExcludeMeta?: (meta: ExcludeMetadata) => void, fallbackTrackedPaths?: ReadonlySet<string>): Promise<CandidateFile[]> {
   const root = resolve(repoRoot);
-  const [globalExclude, infoExclude, tracked] = await Promise.all([globalExcludesPath(root), gitInfoExcludePath(root), trackedGitPaths(root)]);
-  onGlobalExclude?.(globalExclude);
+  const [globalExclude, infoExclude, configFiles, tracked] = await Promise.all([globalExcludesPath(root), gitInfoExcludePath(root), gitConfigFiles(root), trackedGitPaths(root)]);
+  onExcludeMeta?.({
+    globalPath: globalExclude,
+    configSig: computeConfigSig(configFiles),
+    fileSig: computeExcludeFileSig(infoExclude, globalExclude),
+  });
   // If `git ls-files` failed in a git repo (timeout/lock), warn and preserve previously indexed paths inside ignored folders.
+  const previousFiles = fallbackTrackedPaths ?? previous;
   const previousDirs = new Set<string>();
   if (tracked.failed) {
     onWarning();
-    for (const prevPath of previous.keys()) {
+    for (const prevPath of previousFiles.keys()) {
       let slash = prevPath.indexOf('/');
       while (slash !== -1) {
         previousDirs.add(prevPath.slice(0, slash));
@@ -250,7 +281,7 @@ export async function walkRepository(repoRoot: string, previous: Map<string, Pre
       }
       if (!entry.isFile()) continue;
       if (isExcludedArtifact(entry.name)) continue;
-      const isTracked = tracked.files.has(path) || (tracked.failed && previous.has(path));
+      const isTracked = tracked.files.has(path) || (tracked.failed && previousFiles.has(path));
       if (!isTracked && (trackedOnly || ignored(path, rules))) continue;
       paths.push({ absolute, path });
     }

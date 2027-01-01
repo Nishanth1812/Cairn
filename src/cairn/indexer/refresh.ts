@@ -5,7 +5,7 @@ import { existsSync, lstatSync, readFileSync, rmSync, statSync, writeFileSync } 
 import { basename, dirname, join, resolve } from 'node:path';
 import { applyIndexChanges, backgroundLockPath, clearDeadBackgroundLock, FileLimitExceeded, indexLockPath, INDEX_SCHEMA_VERSION, indexRepository, indexRepositoryLocked, indexWaitBudgetMs, IndexingInProgress, withIndexLock } from './indexer.js';
 import { getHeadCommit, getWorkingTreeStatus } from '../core/gitstate/gitRunner.js';
-import { defaultGlobalIgnorePath, gitConfigFiles, gitInfoExcludePath, globalExcludesPath, MAX_CONCURRENT_READS, mapLimited, readCandidate } from './walker.js';
+import { computeConfigSig, computeExcludeFileSig, defaultGlobalIgnorePath, gitConfigFiles, gitInfoExcludePath, globalExcludesPath, MAX_CONCURRENT_READS, mapLimited, readCandidate } from './walker.js';
 import type { Stats } from 'node:fs';
 
 const PATCH_LIMIT = 200;
@@ -117,6 +117,20 @@ export async function refreshIndex(db: Database.Database, repoId: string, root: 
   return refreshed;
 }
 
+/** Best-effort cache write that never stalls or fails a read-only lookup when another process holds the DB write lock. */
+function cacheExcludeMetaBestEffort(db: Database.Database, repoId: string, globalPath: string | null, globalEnv: string, configSig: string, fileSig: string): void {
+  const prevTimeout = db.pragma('busy_timeout', { simple: true }) as number;
+  try {
+    db.pragma('busy_timeout = 0');
+    db.prepare(`UPDATE repositories SET config_json = json_set(COALESCE(config_json, '{}'), '$.globalExcludePath', ?, '$.globalExcludeEnv', ?, '$.globalExcludeConfigSig', ?, '$.globalExcludeFileSig', ?) WHERE id = ?`)
+      .run(globalPath, globalEnv, configSig, fileSig, repoId);
+  } catch {
+    // Non-fatal: the cache is purely an optimization and will be refreshed on the next unlocked lookup or reindex.
+  } finally {
+    db.pragma(`busy_timeout = ${Number.isFinite(prevTimeout) ? prevTimeout : 5000}`);
+  }
+}
+
 async function refreshIndexLocked(db: Database.Database, repoId: string, root: string, options: { reindex: boolean; maxFiles?: number; onNotice?: (message: string) => void }): Promise<Refresh> {
   const state = db.prepare('SELECT active_generation, schema_version, git_head AS gitHead, git_clean AS gitClean FROM repo_index_state WHERE repo_id = ?').get(repoId) as { active_generation: number | null; schema_version: number; gitHead: string | null; gitClean: number } | undefined;
   const generation = state?.active_generation;
@@ -139,30 +153,37 @@ async function refreshIndexLocked(db: Database.Database, repoId: string, root: s
       const completed = (db.prepare('SELECT completed_at AS completedAt FROM index_generations WHERE id = ?').get(generation) as { completedAt: string | null } | undefined)?.completedAt;
       const completedMs = completed ? Date.parse(completed) : NaN;
       if (Number.isFinite(completedMs)) {
-        // Avoid spawning `git config` on warm lookups: stat `.git/info/exclude`, cached global exclude, default global ignore,
-        // and git config files directly; only re-run `git config` if a config file changed or no path was recorded yet.
+        // Avoid spawning `git config` on warm lookups: compare stat signatures (covering edits, creates, and deletes)
+        // of exclude files and git config files directly; only re-run `git config` if config signatures or env changed.
         const [infoExclude, configFiles] = await Promise.all([gitInfoExcludePath(root), gitConfigFiles(root)]);
-        const meta = db.prepare(`SELECT json_type(config_json, '$.globalExcludePath') AS hasPath, json_extract(config_json, '$.globalExcludePath') AS globalPath, json_extract(config_json, '$.globalExcludeEnv') AS globalEnv FROM repositories WHERE id = ?`).get(repoId) as { hasPath: string | null; globalPath: string | null; globalEnv: string | null } | undefined;
+        const meta = db.prepare(`SELECT json_type(config_json, '$.globalExcludePath') AS hasPath, json_extract(config_json, '$.globalExcludePath') AS globalPath, json_extract(config_json, '$.globalExcludeEnv') AS globalEnv, json_extract(config_json, '$.globalExcludeConfigSig') AS configSig, json_extract(config_json, '$.globalExcludeFileSig') AS fileSig FROM repositories WHERE id = ?`).get(repoId) as { hasPath: string | null; globalPath: string | null; globalEnv: string | null; configSig: string | null; fileSig: string | null } | undefined;
         const currentEnv = process.env.GIT_CONFIG_GLOBAL ?? '';
-        const candidates = new Set<string>();
-        if (infoExclude) candidates.add(infoExclude);
-        if (meta?.globalPath) candidates.add(meta.globalPath);
-        candidates.add(defaultGlobalIgnorePath());
-        for (const excludePath of candidates) {
-          const excludeInfo = statOrNull(excludePath);
-          if (excludeInfo && excludeInfo.mtimeMs > completedMs) { structural = true; break; }
+        const currentConfigSig = computeConfigSig(configFiles);
+        const currentFileSig = computeExcludeFileSig(infoExclude, meta?.globalPath ?? null);
+        if (meta?.fileSig && currentFileSig !== meta.fileSig) {
+          structural = true;
+        } else if (!meta?.fileSig) {
+          const candidates = new Set<string>();
+          if (infoExclude) candidates.add(infoExclude);
+          if (meta?.globalPath) candidates.add(meta.globalPath);
+          candidates.add(defaultGlobalIgnorePath());
+          for (const excludePath of candidates) {
+            const excludeInfo = statOrNull(excludePath);
+            if (excludeInfo && excludeInfo.mtimeMs > completedMs) { structural = true; break; }
+          }
         }
         if (!structural) {
-          const configTouched = !meta?.hasPath || (meta.globalEnv ?? '') !== currentEnv || configFiles.some((file) => {
+          const configChanged = !meta?.hasPath || (meta.globalEnv ?? '') !== currentEnv || (meta.configSig ? meta.configSig !== currentConfigSig : configFiles.some((file) => {
             const info = statOrNull(file);
             return Boolean(info && info.mtimeMs > completedMs);
-          });
-          if (configTouched) {
+          }));
+          if (configChanged) {
             const resolved = await globalExcludesPath(root);
+            const resolvedFileSig = computeExcludeFileSig(infoExclude, resolved);
             if ((meta?.hasPath && resolved !== meta.globalPath) || (resolved && (statOrNull(resolved)?.mtimeMs ?? 0) > completedMs)) {
               structural = true;
             } else {
-              db.prepare(`UPDATE repositories SET config_json = json_set(COALESCE(config_json, '{}'), '$.globalExcludePath', ?, '$.globalExcludeEnv', ?) WHERE id = ?`).run(resolved, currentEnv, repoId);
+              cacheExcludeMetaBestEffort(db, repoId, resolved, currentEnv, currentConfigSig, resolvedFileSig);
             }
           }
         }
