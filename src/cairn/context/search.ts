@@ -3,6 +3,7 @@ import { posix as path } from 'node:path';
 import type { SearchResult } from './types.js';
 import { referenceSites, type ReferenceSite } from '../core/referenceSites.js';
 import { CODE_LANGUAGES } from '../indexer/symbols.js';
+import { ftsRepoToken } from '../storage/migrator.js';
 import { queryTerms } from './query.js';
 
 export interface ReferenceHit { path: string; line: number; name: string; kind: string; referenceKind: 'call' | 'import' | 're-export' | 'module-level'; groupName: string }
@@ -12,13 +13,14 @@ const LANGUAGES = CODE_LANGUAGES.map((language) => `'${language}'`).join(', ');
 export function searchChunks(db: Database.Database, repoId: string, query: string, limit = 20): SearchResult[] {
   const terms = queryTerms(query);
   if (!terms.length || !Number.isFinite(limit) || limit < 1) return [];
-  const match = terms.map(term => `"${term.replaceAll('"', '""')}"`).join(' OR ');
+  const termsMatch = terms.map(term => `"${term.replaceAll('"', '""')}"`).join(' OR ');
+  const match = `repo_scope:${ftsRepoToken(repoId)} AND (${termsMatch})`;
   const state = db.prepare('SELECT active_generation FROM repo_index_state WHERE repo_id = ?').get(repoId) as { active_generation: number | null } | undefined;
   if (state?.active_generation == null) return [];
   // Symbols are looked up only for the rows that survive the LIMIT; doing it per match cost 4-5x the search itself.
   const rows = db.prepare(`
     WITH top AS MATERIALIZED (
-      SELECT f.id AS fileId, f.path, c.start_line AS startLine, c.end_line AS endLine, c.safe_text AS safeText, bm25(chunk_fts, 6.0, 4.0, 1.0) AS rank
+      SELECT f.id AS fileId, f.path, c.start_line AS startLine, c.end_line AS endLine, c.safe_text AS safeText, bm25(chunk_fts, 0.0, 6.0, 4.0, 1.0) AS rank
       FROM chunk_fts
       JOIN chunks c ON c.id = chunk_fts.rowid
       JOIN files f ON f.id = c.file_id
@@ -111,7 +113,8 @@ function resolveModule(file: string, specifier: string): string { return stripSo
 export function countSearchFiles(db: Database.Database, repoId: string, query: string): number {
   const terms = queryTerms(query);
   if (!terms.length) return 0;
-  const match = terms.map(term => `"${term.replaceAll('"', '""')}"`).join(' OR ');
+  const termsMatch = terms.map(term => `"${term.replaceAll('"', '""')}"`).join(' OR ');
+  const match = `repo_scope:${ftsRepoToken(repoId)} AND (${termsMatch})`;
   const state = db.prepare('SELECT active_generation FROM repo_index_state WHERE repo_id = ?').get(repoId) as { active_generation: number | null } | undefined;
   if (state?.active_generation == null) return 0;
   return (db.prepare('SELECT COUNT(DISTINCT f.path) AS count FROM chunk_fts JOIN chunks c ON c.id = chunk_fts.rowid JOIN files f ON f.id = c.file_id WHERE chunk_fts MATCH ? AND f.repo_id = ? AND f.generation_id = ?').get(match, repoId, state.active_generation) as { count: number }).count;

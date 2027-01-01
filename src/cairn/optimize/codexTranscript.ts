@@ -23,7 +23,7 @@
 //   fabricate zero-size sessions; they are excluded rather than miscounted.
 //
 import { createReadStream } from 'node:fs';
-import { readdir, stat } from 'node:fs/promises';
+import { open, readdir, stat } from 'node:fs/promises';
 import { join, isAbsolute, resolve } from 'node:path';
 import { createInterface } from 'node:readline';
 import { forEachLine, MAX_LINE_CHARS } from './lineReader.js';
@@ -169,20 +169,49 @@ function sessionIdFromFileName(name: string): string | undefined {
 // belongs to can only be read from its first line: `session_meta.payload.cwd`. Only that
 // one line is read (streamed, then closed); a missing, malformed or cwd-less first line
 // yields `unknown` rather than a date folder or file name dressed up as a project.
+// Reads the first 16 KiB directly to avoid allocating a ReadStream + readline interface for ordinary headers;
+// falls back to streaming only when the first line spans more than 16 KiB.
+const PEEK_BYTES = 16 * 1024;
+function parseSessionMetaCwd(line: string): string | null {
+  const text = line.trim();
+  if (!text) return null;
+  let entry: unknown;
+  try { entry = JSON.parse(text); } catch { return 'unknown'; }
+  if (isObject(entry) && entry.type === 'session_meta' && isObject(entry.payload)) {
+    const cwd = asString(entry.payload.cwd);
+    if (cwd) return cwd;
+  }
+  return 'unknown';
+}
+
 async function peekProject(file: string): Promise<string> {
+  try {
+    const handle = await open(file, 'r');
+    try {
+      const buf = Buffer.allocUnsafe(PEEK_BYTES);
+      const { bytesRead } = await handle.read(buf, 0, PEEK_BYTES, 0);
+      if (bytesRead === 0) return 'unknown';
+      const head = buf.subarray(0, bytesRead).toString('utf8');
+      const lines = head.split(/\r?\n/);
+      // If we hit EOF before PEEK_BYTES or found a newline, check non-empty lines before the last partial segment.
+      const completeCount = bytesRead < PEEK_BYTES ? lines.length : lines.length - 1;
+      for (let i = 0; i < completeCount; i++) {
+        const parsed = parseSessionMetaCwd(lines[i]!);
+        if (parsed !== null) return parsed;
+      }
+      if (bytesRead < PEEK_BYTES) return 'unknown';
+    } finally {
+      await handle.close();
+    }
+  } catch {
+    return 'unknown';
+  }
   const stream = createReadStream(file, { encoding: 'utf8' });
   const lines = createInterface({ input: stream, crlfDelay: Infinity });
   try {
     for await (const line of lines) {
-      const text = line.trim();
-      if (!text) continue;
-      let entry: unknown;
-      try { entry = JSON.parse(text); } catch { return 'unknown'; }
-      if (isObject(entry) && entry.type === 'session_meta' && isObject(entry.payload)) {
-        const cwd = asString(entry.payload.cwd);
-        if (cwd) return cwd;
-      }
-      return 'unknown';
+      const parsed = parseSessionMetaCwd(line);
+      if (parsed !== null) return parsed;
     }
     return 'unknown';
   } catch {
@@ -191,6 +220,18 @@ async function peekProject(file: string): Promise<string> {
     lines.close();
     stream.destroy();
   }
+}
+
+async function mapConcurrent<T, R>(items: readonly T[], limit: number, worker: (item: T) => Promise<R>): Promise<R[]> {
+  const results = new Array<R>(items.length);
+  let next = 0;
+  await Promise.all(Array.from({ length: Math.min(limit, items.length) }, async () => {
+    while (next < items.length) {
+      const index = next++;
+      results[index] = await worker(items[index]!);
+    }
+  }));
+  return results;
 }
 
 // Lists every rollout under `<codex home>/sessions`, grouped by the project (session_meta
@@ -210,17 +251,22 @@ export async function listCodexProjects(home: string): Promise<ProjectListing[]>
   };
   await walk(root);
   files.sort((a, b) => a.localeCompare(b));
-  const byProject = new Map<string, { sessionId: string; file: string; bytes: number | null }[]>();
-  for (const file of files) {
+  const inspected = await mapConcurrent(files, 16, async (file) => {
     const name = file.split(/[\\/]/).pop() ?? '';
     const sessionId = sessionIdFromFileName(name);
-    if (!sessionId) continue;
-    let bytes: number | null = null;
-    try { bytes = (await stat(file)).size; } catch { bytes = null; }
-    const project = await peekProject(file);
-    const sessions = byProject.get(project) ?? [];
-    sessions.push({ sessionId, file, bytes });
-    byProject.set(project, sessions);
+    if (!sessionId) return null;
+    const [bytes, project] = await Promise.all([
+      stat(file).then((info) => info.size, () => null),
+      peekProject(file),
+    ]);
+    return { sessionId, file, bytes, project };
+  });
+  const byProject = new Map<string, { sessionId: string; file: string; bytes: number | null }[]>();
+  for (const item of inspected) {
+    if (!item) continue;
+    const sessions = byProject.get(item.project) ?? [];
+    sessions.push({ sessionId: item.sessionId, file: item.file, bytes: item.bytes });
+    byProject.set(item.project, sessions);
   }
   return [...byProject.entries()]
     .sort((a, b) => a[0].localeCompare(b[0]))

@@ -4,6 +4,7 @@ import { randomUUID } from 'node:crypto';
 import { existsSync, lstatSync, readFileSync, rmSync, statSync, writeFileSync } from 'node:fs';
 import { basename, dirname, join, resolve } from 'node:path';
 import { applyIndexChanges, backgroundLockPath, clearDeadBackgroundLock, indexLockPath, INDEX_SCHEMA_VERSION, indexRepository, indexRepositoryLocked, indexWaitBudgetMs, IndexingInProgress, withIndexLock } from './indexer.js';
+import { getHeadCommit, getWorkingTreeStatus } from '../core/gitstate/gitRunner.js';
 import { gitInfoExcludePath, MAX_CONCURRENT_READS, mapLimited, readCandidate } from './walker.js';
 import type { Stats } from 'node:fs';
 
@@ -117,19 +118,11 @@ export async function refreshIndex(db: Database.Database, repoId: string, root: 
 }
 
 async function refreshIndexLocked(db: Database.Database, repoId: string, root: string, options: { reindex: boolean; maxFiles?: number }): Promise<Refresh> {
-  const state = db.prepare('SELECT active_generation, schema_version FROM repo_index_state WHERE repo_id = ?').get(repoId) as { active_generation: number | null; schema_version: number } | undefined;
+  const state = db.prepare('SELECT active_generation, schema_version, git_head AS gitHead, git_clean AS gitClean FROM repo_index_state WHERE repo_id = ?').get(repoId) as { active_generation: number | null; schema_version: number; gitHead: string | null; gitClean: number } | undefined;
   const generation = state?.active_generation;
   if (generation == null) return 'none';
   // Built by an older extractor: rebuild, or a new kind of symbol stays invisible until its file happens to change.
   if (options.reindex && state?.schema_version !== INDEX_SCHEMA_VERSION) { await indexRepositoryLocked(db, repoId, root, { maxFiles: options.maxFiles }); return 'reindexed'; }
-  const rows = db.prepare('SELECT id, path, mtime_ms AS mtimeMs, size_bytes AS sizeBytes FROM files WHERE generation_id = ?').all(generation) as Array<{ id: number; path: string; mtimeMs: number; sizeBytes: number }>;
-  const changed: Array<{ row: (typeof rows)[number]; info: { mtimeMs: number; size: number } }> = [];
-  const gone: number[] = [];
-  for (const row of rows) {
-    const info = statIndexed(join(root, row.path));
-    if (info === 'gone') gone.push(row.id);
-    else if (info !== 'unknown' && (Math.round(info.mtimeMs) !== row.mtimeMs || info.size !== row.sizeBytes)) changed.push({ row, info });
-  }
 
   let structural = false;
   if (options.reindex) {
@@ -151,7 +144,28 @@ async function refreshIndexLocked(db: Database.Database, repoId: string, root: s
       }
     }
   }
-  if (options.reindex && (structural || changed.length + gone.length > PATCH_LIMIT)) {
+  if (options.reindex && structural) {
+    await indexRepositoryLocked(db, repoId, root, { patchSmall: true, maxFiles: options.maxFiles });
+    return 'reindexed';
+  }
+
+  // On large clean repositories, verify git HEAD + clean tree before statting every file (PERF-05).
+  const rows = db.prepare('SELECT id, path, mtime_ms AS mtimeMs, size_bytes AS sizeBytes FROM files WHERE generation_id = ?').all(generation) as Array<{ id: number; path: string; mtimeMs: number; sizeBytes: number }>;
+  if (!structural && rows.length > 500 && state?.gitClean === 1 && state.gitHead) {
+    try {
+      const [head, status] = await Promise.all([getHeadCommit(root), getWorkingTreeStatus(root)]);
+      if (head === state.gitHead && status.clean) return 'fresh';
+    } catch { /* fall back to per-file stat */ }
+  }
+
+  const changed: Array<{ row: (typeof rows)[number]; info: { mtimeMs: number; size: number } }> = [];
+  const gone: number[] = [];
+  for (const row of rows) {
+    const info = statIndexed(join(root, row.path));
+    if (info === 'gone') gone.push(row.id);
+    else if (info !== 'unknown' && (Math.round(info.mtimeMs) !== row.mtimeMs || info.size !== row.sizeBytes)) changed.push({ row, info });
+  }
+  if (options.reindex && changed.length + gone.length > PATCH_LIMIT) {
     await indexRepositoryLocked(db, repoId, root, { patchSmall: true, maxFiles: options.maxFiles });
     return 'reindexed';
   }
@@ -168,6 +182,7 @@ async function refreshIndexLocked(db: Database.Database, repoId: string, root: s
   db.transaction(() => {
     applyIndexChanges(db, repoId, generation, readable.map(({ row, file }) => ({ path: row.path, file, oldId: row.id })), gone, now);
     db.prepare('UPDATE index_generations SET fingerprint = ? WHERE id = ?').run(`patched:${randomUUID()}`, generation);
+    db.prepare('UPDATE repo_index_state SET git_clean = 0 WHERE repo_id = ?').run(repoId);
   }).immediate();
   return 'patched';
 }

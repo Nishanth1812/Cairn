@@ -48,7 +48,15 @@ export async function splitLines(
     let start = 0;
     let end: number;
     while ((end = chunk.indexOf('\n', start)) >= 0) {
-      complete(chunk.slice(start, end));
+      if (oversized) {
+        // Avoid slicing or allocating the discarded oversized tail when its terminator arrives.
+        pieces = [];
+        pendingChars = 0;
+        oversized = false;
+        onLine(null);
+      } else {
+        complete(chunk.slice(start, end));
+      }
       start = end + 1;
     }
     if (oversized) continue;

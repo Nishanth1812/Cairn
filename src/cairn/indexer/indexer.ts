@@ -5,6 +5,8 @@ import { writeFileSync } from 'node:fs';
 import { createHash } from 'node:crypto';
 import { dirname } from 'node:path';
 import { orderedFingerprint } from '../core/fingerprint/hasher.js';
+import { getHeadCommit, getWorkingTreeStatus } from '../core/gitstate/gitRunner.js';
+import { ftsRepoToken } from '../storage/migrator.js';
 import { freeSpaceBytes, isStorageError, storageFailure } from '../storage/storageErrors.js';
 import { detectLanguage, extractSymbols } from './symbols.js';
 import { chunkText } from './chunker.js';
@@ -204,11 +206,52 @@ export async function indexRepositoryLocked(
   const insertSymbol = db.prepare('INSERT INTO symbols (file_id, name, kind, start_line, end_line) VALUES (?, ?, ?, ?, ?)');
   const insertChunk = db.prepare('INSERT INTO chunks (file_id, ordinal, start_line, end_line, content_hash, safe_text, search_extra, token_estimate) VALUES (?, ?, ?, ?, ?, ?, ?, ?)');
   const insertFileMeta = db.prepare('INSERT INTO file_search_meta(file_id, path_text, symbol_text) VALUES (?, ?, ?)');
-  const storeStatements = { file: insertFile, symbol: insertSymbol, chunk: insertChunk, meta: insertFileMeta };
-  const selectSymbols = db.prepare('SELECT name, kind, start_line, end_line FROM symbols WHERE file_id = ?');
-  const selectChunks = db.prepare('SELECT ordinal, start_line, end_line, content_hash, safe_text, search_extra, token_estimate FROM chunks WHERE file_id = ?');
-  const selectFileMeta = db.prepare('SELECT path_text, symbol_text FROM file_search_meta WHERE file_id = ?');
   const chunkInsertTrigger = (db.prepare("SELECT sql FROM sqlite_master WHERE type = 'trigger' AND name = 'chunks_ai'").get() as { sql: string }).sql;
+
+  // Pre-parse changed files outside the SQLite write transaction to keep the write lock short (PERF-07).
+  type ParsedFile = {
+    file: CandidateFile;
+    language: string | null;
+    symbols: ReturnType<typeof extractSymbols>;
+    chunks: Array<ReturnType<typeof chunkText>[number] & { searchExtra: string }>;
+    pathText: string;
+    symbolText: string;
+  };
+  const parsedChanged: ParsedFile[] = [];
+  const reusedCandidates: Array<{ file: CandidateFile; oldId: number; language: string | null }> = [];
+  for (const file of candidates) {
+    if (!file.unchanged || file.skipped) {
+      const language = file.language ?? detectLanguage(file.path) ?? null;
+      if (file.skipped) {
+        parsedChanged.push({ file, language, symbols: [], chunks: [], pathText: '', symbolText: '' });
+      } else {
+        const symbols = extractSymbols(file.content, file.path);
+        const chunks = chunkText(file.content, symbols).map((chunk) => ({ ...chunk, searchExtra: buildSearchExtra(chunk.safeText) }));
+        parsedChanged.push({
+          file,
+          language,
+          symbols,
+          chunks,
+          pathText: buildSearchText(file.path),
+          symbolText: buildSearchText(symbols.map(({ name }) => name).join(' ')),
+        });
+      }
+    } else {
+      const old = previousByPath.get(file.path)!;
+      reusedCandidates.push({ file, oldId: old.id, language: file.language ?? detectLanguage(file.path) ?? null });
+    }
+  }
+  // Snapshot git clean/HEAD state for large repositories so clean lookups can skip full stat passes (PERF-05).
+  let gitHead: string | null = null;
+  let gitClean = 0;
+  if (candidates.length > 500) {
+    try {
+      const [head, status] = await Promise.all([getHeadCommit(repoRoot), getWorkingTreeStatus(repoRoot)]);
+      gitHead = head;
+      gitClean = head && status.clean ? 1 : 0;
+    } catch { /* non-git or git unavailable */ }
+  }
+
   let symbolCount = 0;
   let chunkCount = 0;
   let generationId = -1;
@@ -218,35 +261,37 @@ export async function indexRepositoryLocked(
       const buildingId = Number(db.prepare('INSERT INTO index_generations (repo_id, fingerprint, status, started_at) VALUES (?, ?, \'building\', ?)').run(repoId, fingerprint, now).lastInsertRowid);
       saveDirectories(db, buildingId, directories);
       db.exec('DROP TRIGGER chunks_ai'); // one bulk insert below is faster than a trigger per chunk
-      for (const file of candidates) {
-        // Skipped files carry no symbols or chunks, so they are always written fresh rather than copied.
-        if (!file.unchanged || file.skipped) {
-          const stored = storeFile(db, repoId, buildingId, file, now, storeStatements);
-          symbolCount += stored.symbols;
-          chunkCount += stored.chunks;
-          continue;
+      for (const parsed of parsedChanged) {
+        const fileId = Number(insertFile.run(repoId, buildingId, parsed.file.path, parsed.file.contentHash, Math.round(parsed.file.mtimeMs), parsed.file.sizeBytes, parsed.language, now).lastInsertRowid);
+        if (parsed.file.skipped) continue;
+        for (const symbol of parsed.symbols) insertSymbol.run(fileId, symbol.name, symbol.kind, symbol.startLine, symbol.endLine);
+        insertFileMeta.run(fileId, parsed.pathText, parsed.symbolText);
+        for (const chunk of parsed.chunks) {
+          insertChunk.run(fileId, chunk.ordinal, chunk.startLine, chunk.endLine, chunk.contentHash, chunk.safeText, chunk.searchExtra, chunk.tokenEstimate);
         }
-        const language = file.language ?? detectLanguage(file.path);
-        const fileId = Number(insertFile.run(repoId, buildingId, file.path, file.contentHash, Math.round(file.mtimeMs), file.sizeBytes, language ?? null, now).lastInsertRowid);
-        const old = previousByPath.get(file.path)!;
-        const symbols = selectSymbols.all(old.id) as Array<{ name: string; kind: string; start_line: number; end_line: number }>;
-        const chunks = selectChunks.all(old.id) as Array<{ ordinal: number; start_line: number; end_line: number; content_hash: string; safe_text: string; search_extra: string; token_estimate: number }>;
-        for (const symbol of symbols) insertSymbol.run(fileId, symbol.name, symbol.kind, symbol.start_line, symbol.end_line);
-        const meta = selectFileMeta.get(old.id) as { path_text: string; symbol_text: string };
-        insertFileMeta.run(fileId, meta.path_text, meta.symbol_text);
-        for (const chunk of chunks) {
-          insertChunk.run(fileId, chunk.ordinal, chunk.start_line, chunk.end_line, chunk.content_hash, chunk.safe_text, chunk.search_extra, chunk.token_estimate);
+        symbolCount += parsed.symbols.length;
+        chunkCount += parsed.chunks.length;
+      }
+      // Copy unchanged files via set-based SQL instead of N+1 per-file selects and inserts (PERF-07, PERF-15).
+      if (reusedCandidates.length) {
+        db.exec('CREATE TEMP TABLE IF NOT EXISTS _cairn_copy_map (old_id INTEGER PRIMARY KEY, new_id INTEGER NOT NULL); DELETE FROM _cairn_copy_map;');
+        const insertMap = db.prepare('INSERT INTO _cairn_copy_map (old_id, new_id) VALUES (?, ?)');
+        for (const reused of reusedCandidates) {
+          const fileId = Number(insertFile.run(repoId, buildingId, reused.file.path, reused.file.contentHash, Math.round(reused.file.mtimeMs), reused.file.sizeBytes, reused.language, now).lastInsertRowid);
+          insertMap.run(reused.oldId, fileId);
         }
-        symbolCount += symbols.length;
-        chunkCount += chunks.length;
+        symbolCount += db.prepare('INSERT INTO symbols (file_id, name, kind, start_line, end_line) SELECT m.new_id, s.name, s.kind, s.start_line, s.end_line FROM _cairn_copy_map m JOIN symbols s ON s.file_id = m.old_id ORDER BY s.id').run().changes;
+        db.prepare('INSERT INTO file_search_meta (file_id, path_text, symbol_text) SELECT m.new_id, fm.path_text, fm.symbol_text FROM _cairn_copy_map m JOIN file_search_meta fm ON fm.file_id = m.old_id').run();
+        chunkCount += db.prepare('INSERT INTO chunks (file_id, ordinal, start_line, end_line, content_hash, safe_text, search_extra, token_estimate) SELECT m.new_id, c.ordinal, c.start_line, c.end_line, c.content_hash, c.safe_text, c.search_extra, c.token_estimate FROM _cairn_copy_map m JOIN chunks c ON c.file_id = m.old_id ORDER BY c.id').run().changes;
+        db.exec('DROP TABLE IF EXISTS _cairn_copy_map');
       }
       // Only this generation's text: 'rebuild' would re-read every repository in the database while holding the write lock.
-      db.prepare('INSERT INTO chunk_fts(rowid, path_text, symbol_text, search_text) SELECT v.id, v.path_text, v.symbol_text, v.search_text FROM files f JOIN chunks c ON c.file_id = f.id JOIN chunk_fts_content v ON v.id = c.id WHERE f.generation_id = ? ORDER BY c.id').run(buildingId);
+      db.prepare('INSERT INTO chunk_fts(rowid, repo_scope, path_text, symbol_text, search_text) SELECT v.id, v.repo_scope, v.path_text, v.symbol_text, v.search_text FROM files f JOIN chunks c ON c.file_id = f.id JOIN chunk_fts_content v ON v.id = c.id WHERE f.generation_id = ? ORDER BY c.id').run(buildingId);
       db.exec(chunkInsertTrigger);
       populateReferenceEdges(db, buildingId);
       populateReferenceSites(db, buildingId);
       db.prepare('UPDATE index_generations SET status = \'ready\', completed_at = ? WHERE id = ?').run(new Date().toISOString(), buildingId);
-      db.prepare('INSERT INTO repo_index_state (repo_id, active_generation, schema_version, updated_at) VALUES (?, ?, ?, ?) ON CONFLICT(repo_id) DO UPDATE SET active_generation = excluded.active_generation, schema_version = excluded.schema_version, updated_at = excluded.updated_at').run(repoId, buildingId, INDEX_SCHEMA_VERSION, new Date().toISOString());
+      db.prepare('INSERT INTO repo_index_state (repo_id, active_generation, schema_version, updated_at, git_head, git_clean) VALUES (?, ?, ?, ?, ?, ?) ON CONFLICT(repo_id) DO UPDATE SET active_generation = excluded.active_generation, schema_version = excluded.schema_version, updated_at = excluded.updated_at, git_head = excluded.git_head, git_clean = excluded.git_clean').run(repoId, buildingId, INDEX_SCHEMA_VERSION, new Date().toISOString(), gitHead, gitClean);
       db.prepare('DELETE FROM index_generations WHERE repo_id = ? AND id != ?').run(repoId, buildingId);
       return buildingId;
     }).immediate();
@@ -298,13 +343,14 @@ function keyedSymbols(db: Database.Database, fileId: number, path: string): Arra
 }
 
 /** Files whose indexed text can mention one of `names`, or undefined for every file of the generation. */
-function pathsMentioning(db: Database.Database, generationId: number, names: string[]): string[] | undefined {
+function pathsMentioning(db: Database.Database, repoId: string, generationId: number, names: string[]): string[] | undefined {
   if (names.some(name => !/[\p{L}\p{N}]/u.test(name))) return undefined; // `$` or `_` alone is not a full-text token
   const find = db.prepare('SELECT DISTINCT f.path FROM chunk_fts JOIN chunks c ON c.id = chunk_fts.rowid JOIN files f ON f.id = c.file_id WHERE chunk_fts MATCH ? AND f.generation_id = ?');
+  const scope = `repo_scope:${ftsRepoToken(repoId)}`;
   const paths: string[] = [];
   for (let offset = 0; offset < names.length; offset += 40) {
-    const match = names.slice(offset, offset + 40).map(name => `"${name.replaceAll('"', '""')}"`).join(' OR ');
-    for (const { path } of find.all(match, generationId) as Array<{ path: string }>) paths.push(path);
+    const terms = names.slice(offset, offset + 40).map(name => `"${name.replaceAll('"', '""')}"`).join(' OR ');
+    for (const { path } of find.all(`${scope} AND (${terms})`, generationId) as Array<{ path: string }>) paths.push(path);
   }
   return paths;
 }
@@ -356,7 +402,7 @@ export function applyIndexChanges(db: Database.Database, repoId: string, generat
   // Names that became defined, or stopped being defined; always among the reshaped ones.
   const flipped = [...reshaped].filter(name => oldNames.has(name) !== newNames.has(name) && !elsewhere.has(name));
 
-  const mentionReshaped = pathsMentioning(db, generationId, [...reshaped]);
+  const mentionReshaped = pathsMentioning(db, repoId, generationId, [...reshaped]);
   const edgePaths = mentionReshaped && new Set([...changed, ...mentionReshaped]);
   if (edgePaths) {
     const restore = db.prepare('INSERT OR IGNORE INTO edges (source_symbol_id, target_symbol_id, target_text, kind, confidence) VALUES (?, ?, ?, ?, ?)');
@@ -370,7 +416,7 @@ export function applyIndexChanges(db: Database.Database, repoId: string, generat
   if (edgeList && !edgeList.length) return;
   populateReferenceEdges(db, generationId, edgeList);
   if (!db.prepare('SELECT 1 FROM reference_index_generations WHERE generation_id = ?').get(generationId)) return;
-  const mentionFlipped = pathsMentioning(db, generationId, flipped);
+  const mentionFlipped = pathsMentioning(db, repoId, generationId, flipped);
   if (!mentionFlipped) return populateReferenceSites(db, generationId);
   const sitePaths = [...new Set([...changed, ...mentionFlipped])];
   for (let offset = 0; offset < sitePaths.length; offset += 200) populateReferenceSites(db, generationId, sitePaths.slice(offset, offset + 200));

@@ -179,20 +179,23 @@ export async function walkRepository(repoRoot: string, previous: Map<string, Pre
     try { entries = await readdir(directory, { withFileTypes: true }); } catch { onWarning(); return; }
     if (onDirectory && metadata) onDirectory({ path: relative(root, directory).split(sep).join('/') || '.', mtimeMs: metadata[0] ? Math.round(metadata[0].mtimeMs) : null, ignoreMtimeMs: metadata[1] ? Math.round(metadata[1].mtimeMs) : null, ignoreSize: metadata[1]?.size ?? null });
     entries.sort((a, b) => a.name.localeCompare(b.name));
+    const subdirs: string[] = [];
     for (const entry of entries) {
       const absolute = join(directory, entry.name);
       const path = relative(root, absolute).split(sep).join('/');
       if (shouldExcludePath(path) || entry.name === '.gitignore') continue;
       if (entry.isDirectory()) {
         if (ignored(path, rules, true)) continue;
-        await visit(absolute, rules); continue;
+        subdirs.push(absolute); continue;
       }
       if (!entry.isFile()) continue;
       if (ignored(path, rules) || isExcludedArtifact(entry.name)) continue;
       paths.push({ absolute, path });
     }
+    if (subdirs.length) await mapLimited(subdirs, 8, (subdir) => visit(subdir, rules));
   };
   await visit(root, baseRules);
+  paths.sort((a, b) => a.path.localeCompare(b.path));
   const entries = await mapLimited(paths, MAX_CONCURRENT_READS, ({ absolute, path }) => candidateFor(absolute, path, previous.get(path), onWarning));
   return entries.filter((file): file is CandidateFile => file !== null);
 }
