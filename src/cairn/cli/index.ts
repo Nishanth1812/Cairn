@@ -3,7 +3,8 @@ import { existsSync, readFileSync, realpathSync } from 'node:fs';
 import { dirname, join, resolve } from 'node:path';
 import { fileURLToPath, pathToFileURL } from 'node:url';
 import { formatContext } from './format.js';
-import { redactDeep, redactSafe } from '../core/security/redactor.js';
+import { buildJsonEnvelope, statusForExitCode } from './envelope.js';
+import { redactSafe } from '../core/security/redactor.js';
 import { getUserPaths } from '../config/paths.js';
 import { isStorageError, storageFailure } from '../storage/storageErrors.js';
 import { performance } from 'node:perf_hooks';
@@ -184,12 +185,11 @@ export async function runCli(argv = process.argv.slice(2), io: CliIo = { stdout:
       const message = redactSafe(parsed.verbose && reportedError instanceof Error && !isStorageError(reportedError) ? reportedError.stack ?? reportedError.message : reportedError instanceof Error ? reportedError.message : String(reportedError));
       const explicitCode = Number((reportedError as { exitCode?: number }).exitCode);
       const code = explicitCode || (/integrity violation|database disk image is malformed|schema version .* is newer|unknown migration version/i.test(message) ? 6 : 1);
-      result = { code, status: code === 2 ? 'invalid_arguments' : code === 3 ? 'missing_resource' : code === 5 ? 'cancelled' : code === 6 ? 'integrity_violation' : 'error', errors: [message] };
+      result = { code, status: statusForExitCode(code), errors: [message] };
     }
   }
   if (parsed.json) {
-    const status = result.status ?? (result.code === 0 ? 'success' : result.code === 4 ? 'partial' : result.code === 5 ? 'cancelled' : result.code === 6 ? 'integrity_violation' : result.code === 3 ? 'missing_resource' : result.code === 2 ? 'invalid_arguments' : 'error');
-    io.stdout(`${JSON.stringify(redactDeep({ schema_version: 1, command, ok: result.code === 0, status, data: result.data ?? null, warnings: result.warnings ?? [], errors: result.errors ?? [] }))}\n`);
+    io.stdout(`${JSON.stringify(buildJsonEnvelope({ command, code: result.code, status: result.status, data: result.data, warnings: result.warnings, errors: result.errors }))}\n`);
   } else {
     if (!parsed.quiet) {
       if (typeof result.data === 'string') io.stdout(`${redactSafe(result.data)}\n`);
@@ -206,6 +206,11 @@ export async function runCli(argv = process.argv.slice(2), io: CliIo = { stdout:
 }
 
 if (process.argv[1] && import.meta.url === pathToFileURL(realpathSync(resolve(process.argv[1]))).href) {
+  const nodeMajor = Number(process.versions.node.split('.')[0]);
+  if (!Number.isFinite(nodeMajor) || nodeMajor < 24) {
+    process.stderr.write(`cairn requires Node.js 24 or newer (current: ${process.version}).\n`);
+    process.exit(1);
+  }
   // A reader that closes early (`cairn context search x | head`) is not an error.
   process.stdout.on('error', (error: NodeJS.ErrnoException) => { if (error.code !== 'EPIPE') throw error; process.exit(process.exitCode ?? 0); });
   runCli().then((code) => { process.exitCode = code; }).catch((error: unknown) => { process.stderr.write(`${redactSafe(error instanceof Error ? error.message : String(error))}\n`); process.exitCode = 1; });

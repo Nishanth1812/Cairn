@@ -6,6 +6,7 @@ import { loadConfig, saveConfig } from '../../config/manager.js';
 import { commandOnPath } from '../../core/env.js';
 import { getGitRoot } from '../../core/gitstate/gitRunner.js';
 import { generateDefaultIntent } from '../../core/intents/intentParser.js';
+import { checkWindowsDirectoryAcl, restrictDirectoryToOwnerSync } from '../../core/security/windowsAcl.js';
 import { CLAUDE_CODE_GUIDELINES, installClaudeHooks, nodeCommand, syncClaudeInstructions, uninstallClaudeHooks } from '../../integrations/claude-code/index.js';
 import { CODEX_GUIDELINES, syncCodexInstructions } from '../../integrations/codex/index.js';
 import { checkIntegrations } from '../../integrations/doctor.js';
@@ -28,7 +29,11 @@ export async function runSetupDoctorCommand(args: string[], compactOutput = fals
   const [group, sub] = args;
   validateFlags(args);
   if (group === 'init') {
-    for (const dir of [paths.config, paths.instructions, paths.state, paths.cache]) await mkdir(dir, PRIVATE_DIR);
+    for (const dir of [paths.config, paths.instructions, paths.state, paths.cache]) {
+      const existed = existsSync(dir);
+      await mkdir(dir, PRIVATE_DIR);
+      if (!existed) restrictDirectoryToOwnerSync(dir);
+    }
     const config = await loadConfig();
     if (!existsSync(join(paths.config, 'config.json'))) await saveConfig(config);
     const db = database(false); db.close();
@@ -103,6 +108,10 @@ export async function runSetupDoctorCommand(args: string[], compactOutput = fals
       if (integrity !== 'ok') warnings.push(`SQLite quick_check: ${integrity}`);
       if (preflight.sizeBytes >= LARGE_DB_WARN_BYTES) {
         warnings.push(`Database is ${formatBytes(preflight.sizeBytes)}; run \`cairn context clean --scope all --yes\` to prune old generations and telemetry.`);
+      }
+      const aclCheck = checkWindowsDirectoryAcl(paths.state);
+      if (!aclCheck.safe) {
+        warnings.push(`State directory ${paths.state} grants permissions to extra principals (${aclCheck.principals.join(', ')}); restrict ACLs to your user account.`);
       }
       const integrations = await checkIntegrations(home);
       const hooksLog = await readFile(join(paths.state, 'hooks.log'), 'utf8').then((value) => value.trim().slice(-500)).catch(() => '');

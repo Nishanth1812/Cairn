@@ -63,7 +63,7 @@ export interface AuditReport {
   sessions?: Array<{ sessionId: string; project: string; nativeSearchCalls: number; largeOutputCount: number }>;
 }
 
-export interface AuditOptions { home: string; project?: string; sessionId?: string; maxSessions?: number; host?: AuditHost; recent?: boolean; perSession?: boolean }
+export interface AuditOptions { home: string; explicitHome?: boolean; project?: string; sessionId?: string; maxSessions?: number; host?: AuditHost; recent?: boolean; perSession?: boolean }
 
 const MAX_ROWS = 10;
 const estimate = (chars: number): number => Math.round(chars / 4 * 1.1);
@@ -343,11 +343,12 @@ async function runClaudeAudit(options: AuditOptions, maxSessions: number, starte
 }
 
 async function runCodexAudit(options: AuditOptions, maxSessions: number, started: number): Promise<AuditReport> {
-  const root = codexProjectsRoot(options.home);
+  const codexOpts = { ignoreEnv: options.explicitHome === true };
+  const root = codexProjectsRoot(options.home, codexOpts);
   if (!existsSync(root)) throw new DataError(`No Codex local data found at ${root}. Either Codex has not run here, or its session data lives somewhere else (CODEX_HOME).`);
   let all: ProjectListing[];
   try {
-    all = await listCodexProjects(options.home);
+    all = await listCodexProjects(options.home, codexOpts);
   } catch (error) {
     throw new DataError(`Codex session directory under ${root} could not be listed (${error instanceof Error && 'code' in error ? String((error as { code?: unknown }).code ?? 'error') : 'error'}: ${error instanceof Error ? error.message : String(error)}); its sessions are excluded as unknown.`);
   }
@@ -412,7 +413,7 @@ async function runCodexAudit(options: AuditOptions, maxSessions: number, started
 }
 
 async function runOpenCodeAudit(options: AuditOptions, maxSessions: number, started: number): Promise<AuditReport> {
-  const database = opencodeDatabasePath({ home: options.home });
+  const database = opencodeDatabasePath({ home: options.home, ...(options.explicitHome ? { env: {} } : {}) });
   const summary = await readOpenCodeDatabase(database, { project: options.project, sessionId: options.sessionId, maxSessions });
   if (!summary.bounds.sessionsListed) throw new DataError(`No OpenCode sessions found in ${database}. Either OpenCode has not run here, or its database lives somewhere else (XDG_DATA_HOME / OPENCODE_DB).`);
   const sessions: NormalizedSession[] = summary.sessions.map((session: OpenCodeSessionSummary) => ({

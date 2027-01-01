@@ -139,18 +139,16 @@ const toUsageTotals = (raw: RawUsage): CodexUsageTotals => ({
   reasoningTokens: raw.reasoning,
 });
 
-// Upstream resolution (codex-rs/utils/home-dir): a non-empty CODEX_HOME wins and is used
-// as-is (relative values resolve against the working directory, as canonicalization would);
-// otherwise the default is `<home>/.codex`. The `home` argument is the caller's home
-// directory, so tests can point the reader at a synthetic tree through it.
-export function codexHome(home: string): string {
-  const override = process.env.CODEX_HOME;
+// Upstream resolution (codex-rs/utils/home-dir): a non-empty CODEX_HOME wins unless the caller
+// explicitly isolated `--home` (options.ignoreEnv); otherwise the default is `<home>/.codex`.
+export function codexHome(home: string, options: { ignoreEnv?: boolean } = {}): string {
+  const override = options.ignoreEnv ? undefined : process.env.CODEX_HOME;
   if (override) return isAbsolute(override) ? override : resolve(override);
   return join(home, '.codex');
 }
 
-export function codexProjectsRoot(home: string): string {
-  return join(codexHome(home), 'sessions');
+export function codexProjectsRoot(home: string, options: { ignoreEnv?: boolean } = {}): string {
+  return join(codexHome(home, options), 'sessions');
 }
 
 // `rollout-<timestamp>-<thread-id>[_<rollout-id>].jsonl` (upstream rollout_file_name.rs).
@@ -238,8 +236,8 @@ async function mapConcurrent<T, R>(items: readonly T[], limit: number, worker: (
 // cwd) each rollout declares. A file whose size cannot be read (deleted mid-scan, locked)
 // is listed with bytes: null and only counted if the later read succeeds, so a missing size
 // never becomes a fake zero — matching listClaudeProjects.
-export async function listCodexProjects(home: string): Promise<ProjectListing[]> {
-  const root = codexProjectsRoot(home);
+export async function listCodexProjects(home: string, options: { ignoreEnv?: boolean } = {}): Promise<ProjectListing[]> {
+  const root = codexProjectsRoot(home, options);
   const files: string[] = [];
   const walk = async (dir: string): Promise<void> => {
     const entries = await readdir(dir, { withFileTypes: true });

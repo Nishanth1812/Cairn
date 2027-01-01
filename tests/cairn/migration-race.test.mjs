@@ -60,7 +60,9 @@ test('a database written by a newer Cairn Context still refuses to run', () => {
   assert.equal(spawnSync('node', ['--no-warnings', BIN, 'init'], { env, encoding: 'utf8' }).status, 0);
   const db = new Database(stateDbPath(env.HOME));
   try { db.prepare("INSERT INTO schema_migrations (version, applied_at, checksum) VALUES (99, 'now', 'x')").run(); } finally { db.close(); }
-  const result = spawnSync('node', ['--no-warnings', BIN, 'repos', 'list'], { env, encoding: 'utf8' });
-  assert.notEqual(result.status, 0);
-  assert.match(result.stderr + result.stdout, /schema version 99 is newer than this Weft supports/);
+  const result = spawnSync('node', ['--no-warnings', BIN, 'repos', 'list', '--json'], { env, encoding: 'utf8' });
+  assert.equal(result.status, 6);
+  const envelope = JSON.parse(result.stdout);
+  assert.equal(envelope.status, 'integrity_violation');
+  assert.match(envelope.errors[0], /schema version 99 is newer than this Cairn supports/);
 });

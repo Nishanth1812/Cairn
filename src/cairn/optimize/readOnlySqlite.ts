@@ -14,6 +14,7 @@ import { performance } from 'node:perf_hooks';
 import { pathToFileURL } from 'node:url';
 import type Database from 'better-sqlite3';
 import { DataError } from './errors.js';
+import { restrictDirectoryToOwnerSync } from '../core/security/windowsAcl.js';
 
 type Db = Database.Database;
 
@@ -163,6 +164,7 @@ async function openSnapshotReadOnly(databasePath: string, label: string): Promis
   try {
     sweepOrphanSnapshots();
     snapshotDir = mkdtempSync(join(tmpdir(), SNAPSHOT_DIR_PREFIX));
+    restrictDirectoryToOwnerSync(snapshotDir);
     liveSnapshots.add(snapshotDir);
     registerSnapshotCleanup();
     const snapshotPath = join(snapshotDir, 'opencode.db');

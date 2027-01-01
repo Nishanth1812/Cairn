@@ -326,8 +326,8 @@ function checkApplied(applied: Map<number, string>, warn: (message: string) => v
   const known = new Map(migrations.map((migration) => [migration.version, migration]));
   const latestVersion = Math.max(...known.keys());
   for (const version of applied.keys()) {
-    if (version > latestVersion) throw new Error(`Database schema version ${version} is newer than this Weft supports (${latestVersion}); update Weft before using this database.`);
-    if (!known.has(version)) throw new Error(`Database contains unknown migration version ${version}; this Weft version cannot safely use it.`);
+    if (version > latestVersion) throw new Error(`Database schema version ${version} is newer than this Cairn supports (${latestVersion}); update Cairn before using this database.`);
+    if (!known.has(version)) throw new Error(`Database contains unknown migration version ${version}; this Cairn version cannot safely use it.`);
     if (checksum(known.get(version)!.sql) !== applied.get(version)) warn(`migration ${version} text differs from the one applied to this database; keeping the database as is`);
   }
 }
