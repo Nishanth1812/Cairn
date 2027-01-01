@@ -71,24 +71,25 @@ export function searchReferences(db: Database.Database, repoId: string, name: st
 function scanReferences(db: Database.Database, repoId: string, name: string): ReferenceHit[] {
   const state = db.prepare('SELECT active_generation FROM repo_index_state WHERE repo_id = ?').get(repoId) as { active_generation: number | null } | undefined;
   if (state?.active_generation == null) return [];
-  const targets = db.prepare('SELECT DISTINCT f.path FROM symbols s JOIN files f ON f.id = s.file_id WHERE s.name = ? AND f.repo_id = ? AND f.generation_id = ?')
-    .all(name, repoId, state.active_generation) as Array<{ path: string }>;
+  const targets = db.prepare('SELECT DISTINCT f.path, s.name FROM symbols s JOIN files f ON f.id = s.file_id WHERE s.name COLLATE NOCASE = ? AND f.repo_id = ? AND f.generation_id = ?')
+    .all(name, repoId, state.active_generation) as Array<{ path: string; name: string }>;
   if (!targets.length) return [];
   if (db.prepare('SELECT 1 FROM reference_index_generations WHERE generation_id = ?').get(state.active_generation)) return searchIndexedReferences(db, repoId, state.active_generation, name, targets);
   // A generation from an older version has no stored sites until its rebuild finishes: read them from the files that can hold one.
   const files = db.prepare(`
     SELECT f.id, f.path, f.language FROM files f
     WHERE f.repo_id = ? AND f.generation_id = ? AND f.language IN (${LANGUAGES})
-      AND EXISTS (SELECT 1 FROM chunks c WHERE c.file_id = f.id AND (instr(c.safe_text, ?) > 0 OR (instr(c.safe_text, 'export') > 0 AND instr(c.safe_text, '*') > 0)))
+      AND EXISTS (SELECT 1 FROM chunks c WHERE c.file_id = f.id AND (instr(lower(c.safe_text), lower(?)) > 0 OR (instr(c.safe_text, 'export') > 0 AND instr(c.safe_text, '*') > 0)))
   `).all(repoId, state.active_generation, name) as Array<{ id: number; path: string; language: string }>;
   const getSymbols = db.prepare('SELECT name, kind, start_line AS startLine, end_line AS endLine FROM symbols WHERE file_id = ? ORDER BY start_line, id');
   const getChunks = db.prepare('SELECT start_line AS startLine, safe_text AS safeText FROM chunks WHERE file_id = ? ORDER BY start_line');
-  const sites = files.flatMap((file) => referenceSites(getChunks.all(file.id) as Array<{ startLine: number; safeText: string }>, getSymbols.all(file.id) as Array<{ name: string; kind: string; startLine: number; endLine: number }>, file.language, new Set([name])).map((site) => ({ ...site, path: file.path })));
+  const declaredNames = new Set(targets.map((target) => target.name));
+  const sites = files.flatMap((file) => referenceSites(getChunks.all(file.id) as Array<{ startLine: number; safeText: string }>, getSymbols.all(file.id) as Array<{ name: string; kind: string; startLine: number; endLine: number }>, file.language, declaredNames).map((site) => ({ ...site, path: file.path })));
   return referenceHits(sites, targets);
 }
 
 function searchIndexedReferences(db: Database.Database, repoId: string, generationId: number, name: string, targets: Array<{ path: string }>): ReferenceHit[] {
-  const sites = db.prepare(`SELECT f.path, r.identifier, r.line, r.group_name AS groupName, r.symbol_kind AS symbolKind, r.reference_kind AS referenceKind, r.specifier FROM reference_sites r JOIN files f ON f.id = r.file_id WHERE (r.identifier = ? OR (r.identifier = '' AND r.specifier IS NOT NULL)) AND f.repo_id = ? AND f.generation_id = ? AND f.language IN (${LANGUAGES})`)
+  const sites = db.prepare(`SELECT f.path, r.identifier, r.line, r.group_name AS groupName, r.symbol_kind AS symbolKind, r.reference_kind AS referenceKind, r.specifier FROM reference_sites r JOIN files f ON f.id = r.file_id WHERE (r.identifier COLLATE NOCASE = ? OR (r.identifier = '' AND r.specifier IS NOT NULL)) AND f.repo_id = ? AND f.generation_id = ? AND f.language IN (${LANGUAGES})`)
     .all(name, repoId, generationId) as Array<ReferenceSite & { path: string }>;
   return referenceHits(sites, targets);
 }

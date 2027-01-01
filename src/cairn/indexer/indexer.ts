@@ -17,6 +17,7 @@ export interface IndexSummary {
 }
 
 export class IndexingInProgress extends Error {}
+export class FileLimitExceeded extends Error {}
 
 export function indexWaitBudgetMs(): number {
   const configured = Number(process.env.CAIRN_INDEX_WAIT_MS ?? 10_000);
@@ -35,7 +36,7 @@ function saveDirectories(db: Database.Database, generationId: number, directorie
 }
 
 export async function indexRepository(
-  db: Database.Database, repoId: string, repoRoot: string, options: { force?: boolean } = {},
+  db: Database.Database, repoId: string, repoRoot: string, options: { force?: boolean; maxFiles?: number } = {},
 ): Promise<IndexSummary> {
   // patchSmall: a small change to a ready generation is applied in place, as refresh does, instead of copying every row and
   // recomputing references for the whole repository. `force`, a schema change or more than 200 changed files still rebuild.
@@ -141,7 +142,7 @@ export async function withIndexLock<T>(db: Database.Database, repoId: string, ac
 }
 
 export async function indexRepositoryLocked(
-  db: Database.Database, repoId: string, repoRoot: string, options: { force?: boolean; patchSmall?: boolean },
+  db: Database.Database, repoId: string, repoRoot: string, options: { force?: boolean; patchSmall?: boolean; maxFiles?: number },
 ): Promise<IndexSummary> {
   const now = new Date().toISOString();
   const state = db.prepare('SELECT active_generation, schema_version FROM repo_index_state WHERE repo_id = ?').get(repoId) as { active_generation: number | null; schema_version: number } | undefined;
@@ -152,6 +153,11 @@ export async function indexRepositoryLocked(
   let warnings = 0;
   const directories: DirectorySnapshot[] = [];
   const candidates = await walkRepository(repoRoot, options.force || state?.schema_version !== INDEX_SCHEMA_VERSION ? new Map() : previous, () => { warnings++; }, directory => directories.push(directory));
+  if (options.maxFiles !== undefined && candidates.length > options.maxFiles) {
+    const note = `Index skipped: repository has more than ${options.maxFiles} tracked files (limit ${options.maxFiles}).`;
+    db.prepare('UPDATE repositories SET config_json = json_set(config_json, \'$.weftOnboardingNote\', ?) WHERE id = ?').run(note, repoId);
+    throw new FileLimitExceeded(note);
+  }
   const fingerprintParts = candidates.flatMap(({ path, contentHash }) => [path, contentHash]);
   const rebuildSchema = state !== undefined && state.schema_version !== INDEX_SCHEMA_VERSION;
   const fingerprint = orderedFingerprint(options.force || rebuildSchema ? [...fingerprintParts, `index-schema:${INDEX_SCHEMA_VERSION}`, randomUUID()] : [...fingerprintParts, `index-schema:${INDEX_SCHEMA_VERSION}`]);

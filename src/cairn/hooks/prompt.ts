@@ -45,20 +45,23 @@ export async function runPromptHook(options: { cwd?: string; stateDir: string; p
     if (generation == null) return '';
     const hits = new Map<string, { line: string; rank: number }>();
     const add = (key: string, line: string, rank: number) => { if (!hits.has(key)) hits.set(key, { line, rank }); };
+    const escapeLike = (value: string) => value.replace(/[\\%_]/g, '\\$&');
     if (identifiers.length) {
       const rows = db.prepare(`SELECT s.name, s.kind, s.start_line AS startLine, s.end_line AS endLine, f.path FROM symbols s JOIN files f ON f.id = s.file_id
-        WHERE f.repo_id = ? AND f.generation_id = ? AND s.name IN (${identifiers.map(() => '?').join(',')}) LIMIT 20`)
+        WHERE f.repo_id = ? AND f.generation_id = ? AND s.name COLLATE NOCASE IN (${identifiers.map(() => '?').join(',')}) LIMIT 20`)
         .all(repo.id, generation, ...identifiers) as Array<{ name: string; kind: string; startLine: number; endLine: number; path: string }>;
       for (const row of rows) add(`${row.path}:${row.startLine}`, `${plain(row.path, 200)}:${row.startLine}${row.endLine > row.startLine ? `-${row.endLine}` : ''}  ${plain(row.name, 200)} (${row.kind})`, 0);
     }
     for (const file of files) {
       const path = file.replace(/^\.?\//, '').toLowerCase();
-      const rows = db.prepare("SELECT path FROM files WHERE repo_id = ? AND generation_id = ? AND (lower(path) = ? OR lower(path) LIKE '%/' || ?) LIMIT 3").all(repo.id, generation, path, path) as Array<{ path: string }>;
+      const escaped = escapeLike(path);
+      const rows = db.prepare("SELECT path FROM files WHERE repo_id = ? AND generation_id = ? AND (lower(path) = ? OR lower(path) LIKE '%/' || ? ESCAPE '\\') LIMIT 3").all(repo.id, generation, path, escaped) as Array<{ path: string }>;
       for (const row of rows) add(row.path, plain(row.path, 200), 1);
     }
     // A plain word counts only when exactly one source file has that base name; "index" or "config" would match half the repo.
     for (const word of words) {
-      const rows = db.prepare("SELECT path FROM files WHERE repo_id = ? AND generation_id = ? AND path NOT LIKE '%.md' AND (lower(path) LIKE '%/' || ? || '.%' OR lower(path) LIKE ? || '.%') LIMIT 2").all(repo.id, generation, word, word) as Array<{ path: string }>;
+      const escaped = escapeLike(word);
+      const rows = db.prepare("SELECT path FROM files WHERE repo_id = ? AND generation_id = ? AND path NOT LIKE '%.md' AND (lower(path) LIKE '%/' || ? || '.%' ESCAPE '\\' OR lower(path) LIKE ? || '.%' ESCAPE '\\') LIMIT 2").all(repo.id, generation, escaped, escaped) as Array<{ path: string }>;
       if (rows.length === 1) add(rows[0]!.path, plain(rows[0]!.path, 200), 2);
     }
     const picked = [...hits.values()].sort((a, b) => a.rank - b.rank).slice(0, MAX_LOCATIONS);

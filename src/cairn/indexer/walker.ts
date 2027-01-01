@@ -1,6 +1,8 @@
 import { lstat, readdir, readFile, stat } from 'node:fs/promises';
-import { extname, join, relative, resolve, sep } from 'node:path';
+import { homedir } from 'node:os';
+import { extname, isAbsolute, join, relative, resolve, sep } from 'node:path';
 import { hashBytes } from '../core/fingerprint/hasher.js';
+import { runGit } from '../core/gitstate/gitRunner.js';
 import { shouldExcludePath } from '../core/security/paths.js';
 import { containsSecret, redactSecrets } from '../core/security/secretScanner.js';
 import { languageOf } from './symbols.js';
@@ -110,17 +112,69 @@ function isMissing(error: unknown): boolean {
   return code === 'ENOENT' || code === 'ENOTDIR';
 }
 
+const DEFAULT_IGNORED_RULES = compileRules(['node_modules/', '/dist/', '/build/'], '');
+
+async function readIgnoreLines(filePath: string, allowSymlink = false): Promise<string[]> {
+  try {
+    const info = await lstat(filePath);
+    if (!allowSymlink && info.isSymbolicLink()) return [];
+    if (!info.isFile() && !(allowSymlink && info.isSymbolicLink())) return [];
+    return (await readFile(filePath, 'utf8')).replace(/^\uFEFF/, '').split(/\r?\n/);
+  } catch {
+    return [];
+  }
+}
+
+/** Resolves `.git/info/exclude` for ordinary checkouts and git worktrees/submodules without spawning git. */
+export async function gitInfoExcludePath(repoRoot: string): Promise<string | null> {
+  const dotGit = join(repoRoot, '.git');
+  const info = await lstat(dotGit).catch(() => null);
+  if (!info) return null;
+  if (info.isDirectory()) return join(dotGit, 'info', 'exclude');
+  if (!info.isFile()) return null;
+  const text = await readFile(dotGit, 'utf8').catch(() => '');
+  const match = /^gitdir:\s*(.+)$/m.exec(text);
+  if (!match?.[1]) return null;
+  const gitDir = resolve(repoRoot, match[1].trim());
+  const common = await readFile(join(gitDir, 'commondir'), 'utf8').catch(() => '');
+  const commonDir = common.trim() ? resolve(gitDir, common.trim()) : gitDir;
+  return join(commonDir, 'info', 'exclude');
+}
+
+async function globalExcludesPath(repoRoot: string): Promise<string | null> {
+  const result = await runGit(repoRoot, ['config', '--path', '--get', 'core.excludesFile'], { timeoutMs: 2000 }).catch(() => null);
+  if (result && result.exitCode === 0) {
+    const configured = result.stdout.trim();
+    if (!configured) return null;
+    return isAbsolute(configured) ? configured : resolve(repoRoot, configured);
+  }
+  const home = process.env.HOME || process.env.USERPROFILE || homedir();
+  const xdgConfig = process.env.XDG_CONFIG_HOME;
+  return xdgConfig ? join(xdgConfig, 'git', 'ignore') : join(home, '.config', 'git', 'ignore');
+}
+
 /**
  * Walk the repository. Returns every indexable file; files skipped on purpose come back with `skipped` set.
  * `onWarning` counts genuine I/O failures only: a failed warning blocks the fast paths, so skips must never count.
  */
 export async function walkRepository(repoRoot: string, previous: Map<string, PreviousFile> = new Map(), onWarning: () => void = () => undefined, onDirectory?: (snapshot: DirectorySnapshot) => void): Promise<CandidateFile[]> {
   const root = resolve(repoRoot);
+  const [globalExclude, infoExclude] = await Promise.all([globalExcludesPath(root), gitInfoExcludePath(root)]);
+  const [globalLines, infoLines] = await Promise.all([
+    globalExclude ? readIgnoreLines(globalExclude, true) : Promise.resolve([]),
+    infoExclude ? readIgnoreLines(infoExclude, false) : Promise.resolve([]),
+  ]);
+  const baseRules: IgnoreRule[] = [
+    ...DEFAULT_IGNORED_RULES,
+    ...compileRules(globalLines, ''),
+    ...compileRules(infoLines, ''),
+  ];
   const paths: Array<{ absolute: string; path: string }> = [];
   const visit = async (directory: string, inheritedRules: IgnoreRule[] = []): Promise<void> => {
-    const metadata = onDirectory ? await Promise.all([stat(directory).catch(() => null), stat(join(directory, '.gitignore')).catch(() => null)]) : undefined;
-    let rules = inheritedRules;
-    try { rules = [...rules, ...compileRules((await readFile(join(directory, '.gitignore'), 'utf8')).replace(/^\uFEFF/, '').split(/\r?\n/), relative(root, directory).split(sep).join('/'))]; } catch { /* no ignore file */ }
+    const ignoreFile = join(directory, '.gitignore');
+    const metadata = onDirectory ? await Promise.all([stat(directory).catch(() => null), lstat(ignoreFile).then((info) => info.isFile() ? info : null, () => null)]) : undefined;
+    const localLines = await readIgnoreLines(ignoreFile, false);
+    const rules = localLines.length ? [...inheritedRules, ...compileRules(localLines, relative(root, directory).split(sep).join('/'))] : inheritedRules;
     let entries;
     try { entries = await readdir(directory, { withFileTypes: true }); } catch { onWarning(); return; }
     if (onDirectory && metadata) onDirectory({ path: relative(root, directory).split(sep).join('/') || '.', mtimeMs: metadata[0] ? Math.round(metadata[0].mtimeMs) : null, ignoreMtimeMs: metadata[1] ? Math.round(metadata[1].mtimeMs) : null, ignoreSize: metadata[1]?.size ?? null });
@@ -138,7 +192,7 @@ export async function walkRepository(repoRoot: string, previous: Map<string, Pre
       paths.push({ absolute, path });
     }
   };
-  await visit(root);
+  await visit(root, baseRules);
   const entries = await mapLimited(paths, MAX_CONCURRENT_READS, ({ absolute, path }) => candidateFor(absolute, path, previous.get(path), onWarning));
   return entries.filter((file): file is CandidateFile => file !== null);
 }

@@ -10,6 +10,23 @@ export interface Task {
 export interface CheckpointInput {
   taskId: string;
   workingTreeFingerprint: string;
+  objective?: string;
+  status?: Task['status'];
+  findings?: Array<{ text: string; evidence: Array<{ path: string; startLine?: number; endLine?: number; hash: string }>; verifiedAt?: string }>;
+  decisions?: string[];
+  verification?: Array<{ command: string; result: string; at: string }>;
+  nextAction?: string;
+  revision?: string;
+  importedNotePayload?: string;
+  verificationRecords?: VerificationRecord[];
+}
+
+export interface Checkpoint {
+  id: string;
+  schemaVersion: number;
+  createdAt: string;
+  taskId: string;
+  workingTreeFingerprint: string;
   objective: string;
   status: Task['status'];
   findings: Array<{ text: string; evidence: Array<{ path: string; startLine?: number; endLine?: number; hash: string }>; verifiedAt?: string }>;
@@ -19,10 +36,6 @@ export interface CheckpointInput {
   revision?: string;
   importedNotePayload?: string;
   verificationRecords?: VerificationRecord[];
-}
-
-export interface Checkpoint extends CheckpointInput {
-  id: string; schemaVersion: number; createdAt: string;
 }
 
 export interface ResumeTaskResult {
@@ -43,10 +56,37 @@ export function createTask(db: Database.Database, repoId: string, title: string)
   return task;
 }
 
+function isHookSnapshotDecision(decision: string): boolean {
+  try {
+    const parsed = JSON.parse(decision) as Record<string, unknown>;
+    return Boolean(parsed && typeof parsed === 'object' && !Array.isArray(parsed) && typeof parsed.branch === 'string' && Array.isArray(parsed.changedFiles) && typeof parsed.lastCommit === 'string');
+  } catch {
+    return false;
+  }
+}
+
+/** Replaces any prior automatic hook snapshot entry while keeping human/agent decisions intact. */
+export function mergeHookDecisions(existingDecisions: string[], detailsJson: string): string[] {
+  return [...existingDecisions.filter((decision) => !isHookSnapshotDecision(decision)), detailsJson];
+}
+
 export function saveCheckpoint(db: Database.Database, input: CheckpointInput): Checkpoint {
-  const previous = input.verificationRecords ? undefined : db.prepare('SELECT payload_json AS payloadJson FROM checkpoints WHERE task_id = ? ORDER BY created_at DESC, rowid DESC LIMIT 1').get(input.taskId) as { payloadJson: string } | undefined;
-  const existing = previous ? (JSON.parse(previous.payloadJson) as CheckpointInput).verificationRecords : undefined;
-  const payload = redactDeep({ ...input, verificationRecords: [...(input.verificationRecords ?? existing ?? [])].slice(-5) });
+  const previousRow = db.prepare('SELECT payload_json AS payloadJson, revision FROM checkpoints WHERE task_id = ? ORDER BY created_at DESC, rowid DESC LIMIT 1').get(input.taskId) as { payloadJson: string; revision: string | null } | undefined;
+  const existing = previousRow ? JSON.parse(previousRow.payloadJson) as Partial<Checkpoint> : undefined;
+  const merged = {
+    taskId: input.taskId,
+    workingTreeFingerprint: input.workingTreeFingerprint,
+    objective: input.objective ?? existing?.objective ?? '',
+    status: input.status ?? existing?.status ?? 'active',
+    findings: input.findings ?? existing?.findings ?? [],
+    decisions: input.decisions ?? existing?.decisions ?? [],
+    verification: input.verification ?? existing?.verification ?? [],
+    nextAction: input.nextAction ?? existing?.nextAction ?? '',
+    ...(input.revision !== undefined ? { revision: input.revision } : existing?.revision !== undefined ? { revision: existing.revision } : previousRow?.revision ? { revision: previousRow.revision } : {}),
+    ...(input.importedNotePayload !== undefined ? { importedNotePayload: input.importedNotePayload } : existing?.importedNotePayload !== undefined ? { importedNotePayload: existing.importedNotePayload } : {}),
+    verificationRecords: [...(input.verificationRecords ?? existing?.verificationRecords ?? [])].slice(-5),
+  };
+  const payload = redactDeep(merged);
   const checkpoint: Checkpoint = { ...payload, id: randomUUID(), schemaVersion: 1, createdAt: now() };
   db.transaction(() => {
     db.prepare(`INSERT INTO checkpoints (id, task_id, schema_version, revision, working_tree_fingerprint, payload_json, created_at)
@@ -54,7 +94,7 @@ export function saveCheckpoint(db: Database.Database, input: CheckpointInput): C
       checkpoint.id, checkpoint.taskId, checkpoint.schemaVersion, checkpoint.revision ?? null,
       checkpoint.workingTreeFingerprint, JSON.stringify(payload), checkpoint.createdAt,
     );
-    db.prepare('UPDATE tasks SET status = ?, updated_at = ? WHERE id = ?').run(input.status, checkpoint.createdAt, input.taskId);
+    db.prepare('UPDATE tasks SET status = ?, updated_at = ? WHERE id = ?').run(payload.status, checkpoint.createdAt, input.taskId);
   }).immediate();
   return checkpoint;
 }
@@ -79,7 +119,7 @@ export function resumeTask(db: Database.Database, taskId: string, currentFingerp
     .get(taskId) as { id: string; schemaVersion: number; revision: string | null; workingTreeFingerprint: string; payloadJson: string; createdAt: string } | undefined;
   if (!checkpointRow) return { task: row, checkpoint: null, isStale: false, staleEvidence: [] };
   const checkpoint: Checkpoint = {
-    ...JSON.parse(checkpointRow.payloadJson) as CheckpointInput,
+    ...JSON.parse(checkpointRow.payloadJson) as Omit<Checkpoint, 'id' | 'schemaVersion' | 'createdAt'>,
     id: checkpointRow.id, schemaVersion: checkpointRow.schemaVersion, createdAt: checkpointRow.createdAt,
     workingTreeFingerprint: checkpointRow.workingTreeFingerprint, revision: checkpointRow.revision ?? undefined,
   };

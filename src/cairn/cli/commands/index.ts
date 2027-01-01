@@ -9,7 +9,7 @@ import { setupWeft, type Harness } from '../../integrations/setup.js';
 import { createTask, resumeTask, saveCheckpoint } from '../../memory/taskManager.js';
 import { checkRepoHealth, type HealthReport } from '../../health/healthChecker.js';
 import { generatePortfolioSummary } from '../../health/portfolio.js';
-import { indexRepository, IndexingInProgress } from '../../indexer/indexer.js';
+import { FileLimitExceeded, indexRepository, IndexingInProgress } from '../../indexer/indexer.js';
 import { packContext } from '../../context/packer.js';
 import { countSearchFiles, searchChunks, searchReferences } from '../../context/search.js';
 import { rankCandidates } from '../../context/ranker.js';
@@ -151,13 +151,25 @@ function commandOnPath(name: string): boolean {
   return (process.env.PATH ?? '').split(delimiter).some((dir) => extensions.some((extension) => existsSync(join(dir, `${name}${extension}`))));
 }
 
+async function checkpointTask(db: Database.Database, id: string): Promise<Result> {
+  const task = db.prepare('SELECT repo_id FROM tasks WHERE id = ?').get(id) as { repo_id: string } | undefined;
+  if (!task) fail(`Task not found: ${id}`, 3);
+  const repo = repoRow(db, task.repo_id);
+  const git = await getWorkingTreeStatus(repo.root_path);
+  const head = await getHeadCommit(repo.root_path);
+  const fingerprint = computeWorkingTreeFingerprint(git, head ?? '', git.branch);
+  return { code: 0, data: saveCheckpoint(db, { taskId: id, workingTreeFingerprint: fingerprint, ...(head ? { revision: head } : {}) }) };
+}
+
 export async function runCommand(args: string[], compactOutput = false): Promise<Result> {
   const [group, sub, ...rest] = args;
   validateFlags(args);
   // `context verify` is the verify command; a bare `context verify` stays a search for the word.
   if (group === 'context' && sub === 'verify' && (args.includes('--') || args.includes('--suggest'))) return runCommand(['verify', ...args.slice(2)], compactOutput);
   if (group === 'verify') {
-    const separator = args.indexOf('--'), command = separator < 0 ? '' : shellCommand(args.slice(separator + 1));
+    const separator = args.indexOf('--'), commandWords = separator < 0 ? [] : args.slice(separator + 1);
+    const command = commandWords.length ? shellCommand(commandWords) : '';
+    const displayCommand = commandWords.length <= 1 ? command : commandWords.map((word) => /[\s"]/.test(word) ? JSON.stringify(word) : word).join(' ');
     const root = await getGitRoot(process.cwd()); if (!root) fail('Current directory is not a Git repository.', 3);
     const db = database();
     try {
@@ -170,10 +182,10 @@ export async function runCommand(args: string[], compactOutput = false): Promise
         : db.prepare("SELECT id FROM tasks WHERE repo_id = ? AND status = 'active' ORDER BY updated_at DESC LIMIT 1").get(repo.id) as { id: string } | undefined;
       if (taskId && !task) fail(`Task not found for this repository: ${taskId}`, 3);
       if (!task) task = createTask(db, repo.id, 'Verification');
-      const record = await runVerification(root, command, { timeoutMs });
+      const record = await runVerification(root, command, { timeoutMs, displayCommand });
       if (!db.prepare('SELECT 1 FROM checkpoints WHERE task_id = ? LIMIT 1').get(task.id)) {
-        const current = await getWorkingTreeStatus(root), fingerprint = computeWorkingTreeFingerprint(current, await getHeadCommit(root) ?? '', current.branch);
-        saveCheckpoint(db, { taskId: task.id, workingTreeFingerprint: fingerprint, objective: '', status: 'active', findings: [], decisions: [], verification: [], nextAction: '' });
+        const current = await getWorkingTreeStatus(root), head = await getHeadCommit(root), fingerprint = computeWorkingTreeFingerprint(current, head ?? '', current.branch);
+        saveCheckpoint(db, { taskId: task.id, workingTreeFingerprint: fingerprint, ...(head ? { revision: head } : {}) });
       }
       recordVerification(db, task.id, record);
       return { code: record.exitCode, data: record };
@@ -302,7 +314,18 @@ export async function runCommand(args: string[], compactOutput = false): Promise
     fail('Use `cairn context repos register|unregister|list|fuzzy|status`.', 2);
   }
   if (group === 'index') {
-    const db = database(); try { const repo = repoRow(db, positional(args.slice(1))[0]); const config = await loadConfig(); const note = await indexWithinLimit(repo.root_path, config.maxTrackedFiles, db, repo.id); return note ? { code: 0, data: { skipped: true, note } } : { code: 0, data: await indexRepository(db, repo.id, repo.root_path, { force: args.includes('--force') }) }; } finally { db.close(); }
+    const db = database(); try {
+      const repo = repoRow(db, positional(args.slice(1))[0]);
+      const config = await loadConfig();
+      const note = await indexWithinLimit(repo.root_path, config.maxTrackedFiles, db, repo.id);
+      if (note) return { code: 0, data: { skipped: true, note } };
+      try {
+        return { code: 0, data: await indexRepository(db, repo.id, repo.root_path, { force: args.includes('--force'), maxFiles: config.maxTrackedFiles }) };
+      } catch (error) {
+        if (error instanceof FileLimitExceeded) return { code: 0, data: { skipped: true, note: error.message } };
+        throw error;
+      }
+    } finally { db.close(); }
   }
   if (group === 'search' || group === 'context') {
     // `--refs <symbol>` takes the symbol inline; `search "<symbol>" --refs`, the form agents were taught, takes it from the query words.
@@ -357,8 +380,12 @@ export async function runCommand(args: string[], compactOutput = false): Promise
       indexingNotices.push(...skipped);
       const refreshStarted = performance.now();
       for (const repo of repos) {
-        try { await refreshIndex(db, repo.id, repo.root_path, { reindex: true }); }
+        try { await refreshIndex(db, repo.id, repo.root_path, { reindex: true, maxFiles: maxTrackedFiles }); }
         catch (error) {
+          if (error instanceof FileLimitExceeded) {
+            indexingNotices.push(`${repo.display_name}: ${error.message} Raise maxTrackedFiles in ${join(paths.config, 'config.json')} and retry.`);
+            continue;
+          }
           if (!(error instanceof IndexingInProgress)) throw error;
           const state = db.prepare('SELECT active_generation FROM repo_index_state WHERE repo_id = ?').get(repo.id) as { active_generation: number | null } | undefined;
           if (state?.active_generation == null) return { code: 0, data: error.message };
@@ -442,26 +469,29 @@ export async function runCommand(args: string[], compactOutput = false): Promise
   if (group === 'task') {
     const db = database(); try {
       if (sub === 'start') {
-        const parts = positional(rest); const repos = allRepos(db); const last = parts.at(-1);
-        const target = last ? repos.find((repo) => repo.name.toLowerCase() === last.toLowerCase() || repo.id === last || repo.rootPath.toLowerCase() === resolve(last).toLowerCase()) : undefined;
+        const explicitRepo = option(rest, '--repo');
+        const parts = positional(rest);
+        const checkout = gitRootOf(process.cwd()), insideGit = existsSync(join(checkout, '.git'));
+        const repos = allRepos(db);
+        const last = parts.at(-1);
+        const normPath = (p: string) => p.replace(/\\/g, '/').toLowerCase();
+        const canonicalLast = last ? normPath(canonicalize(resolve(last))) : '';
+        const resolvedLast = last ? normPath(resolve(last)) : '';
+        const target = !explicitRepo && last && parts.length > 1
+          ? repos.find((repo) => repo.id === last || normPath(repo.rootPath) === canonicalLast || normPath(repo.rootPath) === resolvedLast || (!insideGit && repo.name.toLowerCase() === last.toLowerCase()))
+          : undefined;
         const title = (target ? parts.slice(0, -1) : parts).join(' ');
-        if (!title) fail('Usage: cairn context task start <title> [repo]', 2);
-        return { code: 0, data: createTask(db, repoRow(db, target?.id).id, title) };
+        if (!title) fail('Usage: cairn context task start <title> [--repo <repo>]', 2);
+        return { code: 0, data: createTask(db, repoRow(db, explicitRepo ?? target?.id).id, title) };
       }
       if (sub === 'resume') { const id = positional(rest)[0]; if (!id) fail('Usage: cairn context task resume <id>', 2); const task = db.prepare('SELECT repo_id FROM tasks WHERE id = ?').get(id) as { repo_id: string } | undefined; if (!task) fail(`Task not found: ${id}`, 3); const repo = repoRow(db, task.repo_id); const git = await getWorkingTreeStatus(repo.root_path); const fingerprint = computeWorkingTreeFingerprint(git, await getHeadCommit(repo.root_path) ?? '', git.branch); return { code: 0, data: resumeTask(db, id, fingerprint) }; }
-      if (sub === 'checkpoint') { const id = positional(rest)[0]; if (!id) fail('Usage: cairn context task checkpoint <id>', 2); const task = db.prepare('SELECT repo_id FROM tasks WHERE id = ?').get(id) as { repo_id: string } | undefined; if (!task) fail(`Task not found: ${id}`, 3); const repo = repoRow(db, task.repo_id); const git = await getWorkingTreeStatus(repo.root_path); const fingerprint = computeWorkingTreeFingerprint(git, await getHeadCommit(repo.root_path) ?? '', git.branch); return { code: 0, data: saveCheckpoint(db, { taskId: id, workingTreeFingerprint: fingerprint, objective: '', status: 'active', findings: [], decisions: [], verification: [], nextAction: '' }) }; }
+      if (sub === 'checkpoint') { const id = positional(rest)[0]; if (!id) fail('Usage: cairn context task checkpoint <id>', 2); return await checkpointTask(db, id); }
       fail('Use `cairn context task start|resume|checkpoint`.', 2);
     } finally { db.close(); }
   }
   if (group === 'checkpoint') {
     const id = sub; if (!id) fail('Usage: cairn context checkpoint <id>', 2);
-    const db = database(); try {
-      const task = db.prepare('SELECT repo_id FROM tasks WHERE id = ?').get(id) as { repo_id: string } | undefined;
-      if (!task) fail(`Task not found: ${id}`, 3);
-      const repo = repoRow(db, task.repo_id); const git = await getWorkingTreeStatus(repo.root_path);
-      const fingerprint = computeWorkingTreeFingerprint(git, await getHeadCommit(repo.root_path) ?? '', git.branch);
-      return { code: 0, data: saveCheckpoint(db, { taskId: id, workingTreeFingerprint: fingerprint, objective: '', status: 'active', findings: [], decisions: [], verification: [], nextAction: '' }) };
-    } finally { db.close(); }
+    const db = database(); try { return await checkpointTask(db, id); } finally { db.close(); }
   }
   if (group === 'intent') {
     const path = join(paths.instructions, 'intent.md');

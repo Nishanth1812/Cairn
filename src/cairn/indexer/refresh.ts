@@ -4,7 +4,7 @@ import { randomUUID } from 'node:crypto';
 import { existsSync, lstatSync, readFileSync, rmSync, statSync, writeFileSync } from 'node:fs';
 import { basename, dirname, join, resolve } from 'node:path';
 import { applyIndexChanges, backgroundLockPath, clearDeadBackgroundLock, indexLockPath, INDEX_SCHEMA_VERSION, indexRepository, indexRepositoryLocked, indexWaitBudgetMs, IndexingInProgress, withIndexLock } from './indexer.js';
-import { MAX_CONCURRENT_READS, mapLimited, readCandidate } from './walker.js';
+import { gitInfoExcludePath, MAX_CONCURRENT_READS, mapLimited, readCandidate } from './walker.js';
 import type { Stats } from 'node:fs';
 
 const PATCH_LIMIT = 200;
@@ -101,11 +101,11 @@ async function awaitIndex(db: Database.Database, repoId: string, root: string): 
  * Modified and deleted files are found by stat and patched in place; directory snapshots detect
  * structural and ignore-rule changes when `reindex` is set.
  */
-export async function refreshIndex(db: Database.Database, repoId: string, root: string, options: { reindex: boolean }): Promise<Refresh> {
+export async function refreshIndex(db: Database.Database, repoId: string, root: string, options: { reindex: boolean; maxFiles?: number }): Promise<Refresh> {
   const state = db.prepare('SELECT active_generation, schema_version FROM repo_index_state WHERE repo_id = ?').get(repoId) as { active_generation: number | null; schema_version: number } | undefined;
   if (state?.active_generation == null) {
     if (!options.reindex) return 'none';
-    if (db.name === ':memory:') { await indexRepository(db, repoId, root); return 'reindexed'; }
+    if (db.name === ':memory:') { await indexRepository(db, repoId, root, { maxFiles: options.maxFiles }); return 'reindexed'; }
     await awaitIndex(db, repoId, root);
     return 'reindexed';
   }
@@ -116,12 +116,12 @@ export async function refreshIndex(db: Database.Database, repoId: string, root: 
   return refreshed;
 }
 
-async function refreshIndexLocked(db: Database.Database, repoId: string, root: string, options: { reindex: boolean }): Promise<Refresh> {
+async function refreshIndexLocked(db: Database.Database, repoId: string, root: string, options: { reindex: boolean; maxFiles?: number }): Promise<Refresh> {
   const state = db.prepare('SELECT active_generation, schema_version FROM repo_index_state WHERE repo_id = ?').get(repoId) as { active_generation: number | null; schema_version: number } | undefined;
   const generation = state?.active_generation;
   if (generation == null) return 'none';
   // Built by an older extractor: rebuild, or a new kind of symbol stays invisible until its file happens to change.
-  if (options.reindex && state?.schema_version !== INDEX_SCHEMA_VERSION) { await indexRepositoryLocked(db, repoId, root, {}); return 'reindexed'; }
+  if (options.reindex && state?.schema_version !== INDEX_SCHEMA_VERSION) { await indexRepositoryLocked(db, repoId, root, { maxFiles: options.maxFiles }); return 'reindexed'; }
   const rows = db.prepare('SELECT id, path, mtime_ms AS mtimeMs, size_bytes AS sizeBytes FROM files WHERE generation_id = ?').all(generation) as Array<{ id: number; path: string; mtimeMs: number; sizeBytes: number }>;
   const changed: Array<{ row: (typeof rows)[number]; info: { mtimeMs: number; size: number } }> = [];
   const gone: number[] = [];
@@ -142,9 +142,17 @@ async function refreshIndexLocked(db: Database.Database, repoId: string, root: s
       const ignore = statOrNull(join(root, directory.path, '.gitignore'));
       if (!info || directory.mtimeMs === null || Math.round(info.mtimeMs) !== directory.mtimeMs || (ignore ? Math.round(ignore.mtimeMs) : null) !== directory.ignoreMtimeMs || (ignore?.size ?? null) !== directory.ignoreSize) structural = true;
     }
+    if (!structural) {
+      const infoExclude = await gitInfoExcludePath(root);
+      if (infoExclude) {
+        const excludeInfo = statOrNull(infoExclude);
+        const completed = (db.prepare('SELECT completed_at AS completedAt FROM index_generations WHERE id = ?').get(generation) as { completedAt: string | null } | undefined)?.completedAt;
+        if (excludeInfo && completed && excludeInfo.mtimeMs > Date.parse(completed)) structural = true;
+      }
+    }
   }
   if (options.reindex && (structural || changed.length + gone.length > PATCH_LIMIT)) {
-    await indexRepositoryLocked(db, repoId, root, { patchSmall: true });
+    await indexRepositoryLocked(db, repoId, root, { patchSmall: true, maxFiles: options.maxFiles });
     return 'reindexed';
   }
   if (!changed.length && !gone.length) return 'fresh';

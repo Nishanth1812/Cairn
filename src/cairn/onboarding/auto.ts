@@ -8,6 +8,8 @@ import { loadConfig } from '../config/manager.js';
 import { CLI_BUSY_TIMEOUT_MS, openDatabase } from '../storage/db.js';
 import { migrate } from '../storage/migrator.js';
 import { runGit } from '../core/gitstate/gitRunner.js';
+import { shouldExcludePath } from '../core/security/paths.js';
+import { isExcludedArtifact } from '../indexer/walker.js';
 
 // Generous on purpose: this never runs inside a hook, and a busy machine must not make a normal repository look unindexable.
 const FILE_COUNT_TIMEOUT_MS = 15_000;
@@ -57,16 +59,24 @@ export async function ensureRepoOnboarded(cwd: string, options: { stateDir?: str
   } finally { db.close(); }
 }
 
-/** Called by the detached index child (and MCP's first synchronous index), never by the hook. */
+/** Checks whether a repository's indexable file count stays within `maxTrackedFiles` (counting both tracked and untracked files). */
 export async function indexWithinLimit(root: string, limit: number, db: ReturnType<typeof openDatabase>, repoId: string) {
   let note: string | null = null;
   try {
-    const { stdout, stderr, exitCode } = await runGit(root, ['ls-files', '-z'], { timeoutMs: FILE_COUNT_TIMEOUT_MS, maxBufferBytes: 64 * 1024 * 1024 });
+    const { stdout, stderr, exitCode } = await runGit(root, ['ls-files', '-z', '--cached', '--others', '--exclude-standard'], { timeoutMs: FILE_COUNT_TIMEOUT_MS, maxBufferBytes: 64 * 1024 * 1024 });
     if (exitCode !== 0) throw new Error(stderr.trim().split('\n')[0] || `git ls-files exited with code ${exitCode}`);
-    let count = 0;
-    for (const file of stdout.split('\0')) if (file && ++count > limit) break;
-    if (count > limit) note = `Index skipped: repository has more than ${limit} tracked files (limit ${limit}).`;
-  } catch (error) { note = `Index skipped: tracked files could not be counted (${(error as NodeJS.ErrnoException).code === 'ENOENT' ? 'git was not found on PATH' : (error as Error).message}).`; }
+    const seen = new Set<string>();
+    for (const file of stdout.split('\0')) {
+      if (!file) continue;
+      const normalized = file.replace(/\\/g, '/');
+      if (normalized === '.gitignore' || normalized.endsWith('/.gitignore')) continue;
+      if (shouldExcludePath(normalized) || isExcludedArtifact(basename(normalized))) continue;
+      if (normalized.startsWith('node_modules/') || normalized.includes('/node_modules/') || normalized.startsWith('dist/') || normalized.startsWith('build/')) continue;
+      seen.add(normalized);
+      if (seen.size > limit) break;
+    }
+    if (seen.size > limit) note = `Index skipped: repository has more than ${limit} tracked files (limit ${limit}).`;
+  } catch (error) { note = `Index skipped: files could not be counted (${(error as NodeJS.ErrnoException).code === 'ENOENT' ? 'git was not found on PATH' : (error as Error).message}).`; }
   db.prepare('UPDATE repositories SET config_json = json_set(config_json, \'$.weftOnboardingNote\', ?) WHERE id = ?').run(note, repoId);
   return note;
 }

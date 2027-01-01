@@ -1,4 +1,5 @@
-import { readFile } from 'node:fs/promises';
+import { lstat, readFile, realpath } from 'node:fs/promises';
+import { dirname, isAbsolute, relative, resolve } from 'node:path';
 import { writeAtomic } from '../core/atomicWrite.js';
 
 export const BEGIN_MANAGED_BLOCK = '<!-- BEGIN WEFT MANAGED BLOCK -->';
@@ -26,7 +27,24 @@ export class DamagedMarkers extends Error {
   }
 }
 
-export async function syncInstructions(targetPath: string, managedContent: string, dryRun = false): Promise<{ modified: boolean; content: string }> {
+async function assertConfinedTarget(targetPath: string, confineToDir: string): Promise<void> {
+  const info = await lstat(targetPath).catch((error: NodeJS.ErrnoException) => {
+    if (error.code === 'ENOENT') return undefined;
+    throw error;
+  });
+  if (info?.isSymbolicLink()) {
+    throw new Error(`Refusing to modify ${targetPath}: symlinked instruction files inside a repository are not followed.`);
+  }
+  const realRoot = await realpath(resolve(confineToDir));
+  const realParent = await realpath(dirname(resolve(targetPath)));
+  const rel = relative(realRoot, realParent);
+  if (rel.startsWith('..') || isAbsolute(rel)) {
+    throw new Error(`Refusing to modify ${targetPath}: resolved path leaves repository ${realRoot}.`);
+  }
+}
+
+export async function syncInstructions(targetPath: string, managedContent: string, dryRun = false, options: { confineToDir?: string } = {}): Promise<{ modified: boolean; content: string }> {
+  if (options.confineToDir) await assertConfinedTarget(targetPath, options.confineToDir);
   let original: string;
   try { original = await readFile(targetPath, 'utf8'); }
   catch (error) {

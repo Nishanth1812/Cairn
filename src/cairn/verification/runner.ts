@@ -82,7 +82,7 @@ function runShell(repoRoot: string, command: string, timeoutMs: number): Promise
   });
 }
 
-export async function runVerification(repoRoot: string, command: string, options: { timeoutMs?: number } = {}): Promise<VerificationRecord> {
+export async function runVerification(repoRoot: string, command: string, options: { timeoutMs?: number; displayCommand?: string } = {}): Promise<VerificationRecord> {
   const started = Date.now(), ranAt = new Date().toISOString(), timeoutMs = options.timeoutMs ?? 120_000;
   // Snapshot before and after: a formatter or codegen step writes files only while the command runs.
   const before = await changedSnapshot(repoRoot);
@@ -90,7 +90,7 @@ export async function runVerification(repoRoot: string, command: string, options
   const after = await changedSnapshot(repoRoot);
   const beforeSet = new Set(before);
   return {
-    command,
+    command: options.displayCommand ?? command,
     exitCode,
     durationMs: Date.now() - started,
     outputTail: redactSafe(Buffer.from(output).subarray(-4096).toString('utf8')),

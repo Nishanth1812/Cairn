@@ -9,7 +9,7 @@ import { writeAtomic } from '../core/atomicWrite.js';
 import { HOOK_BUSY_TIMEOUT_MS, openDatabase } from '../storage/db.js';
 import { CHECKPOINT_FILE_CAP } from '../storage/maintenance.js';
 import { migrate } from '../storage/migrator.js';
-import { latestVerification, resumeTask, saveCheckpoint } from '../memory/taskManager.js';
+import { latestVerification, mergeHookDecisions, resumeTask, saveCheckpoint } from '../memory/taskManager.js';
 import { runGit, type WorkingTreeStatus } from '../core/gitstate/gitRunner.js';
 import { computeWorkingTreeFingerprint } from '../core/fingerprint/hasher.js';
 import { estimateTokens } from '../core/estimate/tokenEstimator.js';
@@ -166,13 +166,20 @@ export async function runCheckpointHook(options: { cwd?: string; stateDir: strin
       if (!status || typeof status === 'string') return;
       const headId = typeof head === 'string' ? head : '';
       const fingerprint = computeWorkingTreeFingerprint(status, headId, status.branch);
-      const previous = db.prepare('SELECT working_tree_fingerprint AS fingerprint, revision FROM checkpoints WHERE task_id = ? ORDER BY created_at DESC, rowid DESC LIMIT 1').get(task.id) as { fingerprint: string; revision: string | null } | undefined;
+      const previous = db.prepare('SELECT working_tree_fingerprint AS fingerprint, revision, payload_json AS payloadJson FROM checkpoints WHERE task_id = ? ORDER BY created_at DESC, rowid DESC LIMIT 1').get(task.id) as { fingerprint: string; revision: string | null; payloadJson: string } | undefined;
       if (previous?.fingerprint === fingerprint && previous.revision === headId) return;
+      const existingDecisions = previous ? ((JSON.parse(previous.payloadJson) as { decisions?: string[] }).decisions ?? []) : [];
       const allChanged = [...new Set([...status.staged, ...status.unstaged, ...status.untracked])];
       const verification = latestVerification(db, task.id);
       // A long-running session can touch thousands of files; the checkpoint keeps a bounded list and the true count.
       const details = redactSafe(JSON.stringify({ branch: status.branch, changedFiles: allChanged.slice(0, CHECKPOINT_FILE_CAP), changedCount: allChanged.length, lastCommit: headId }));
-      saveCheckpoint(db, { taskId: task.id, workingTreeFingerprint: fingerprint, revision: headId, objective: '', status: 'active', findings: [], decisions: [details], verification: verification ? [{ command: verification.command, result: verification.exitCode === 0 ? 'passed' : `failed (exit ${verification.exitCode})`, at: verification.ranAt }] : [], nextAction: '' });
+      saveCheckpoint(db, {
+        taskId: task.id,
+        workingTreeFingerprint: fingerprint,
+        revision: headId,
+        decisions: mergeHookDecisions(existingDecisions, details),
+        ...(verification ? { verification: [{ command: verification.command, result: verification.exitCode === 0 ? 'passed' : `failed (exit ${verification.exitCode})`, at: verification.ranAt }] } : {}),
+      });
     } finally { db.close(); }
   }, options.budgetMs, options.budgetMs, (error) => logHookFailure(options.stateDir, error));
 }
