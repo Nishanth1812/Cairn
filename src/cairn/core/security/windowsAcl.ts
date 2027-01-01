@@ -1,23 +1,46 @@
 import { spawn, spawnSync } from 'node:child_process';
 import { userInfo } from 'node:os';
+import { join } from 'node:path';
+
+const SYSTEM32 = join(process.env.SystemRoot || 'C:\\Windows', 'System32');
+const ICACLS_EXE = join(SYSTEM32, 'icacls.exe');
+const WHOAMI_EXE = join(SYSTEM32, 'whoami.exe');
+
+let cachedUserPrincipal: string | null | undefined;
+
+/** Resolves the current Windows user SID (`*S-1-5-...`) via System32\whoami.exe, falling back to username. */
+function currentWindowsPrincipal(): string | null {
+  if (cachedUserPrincipal !== undefined) return cachedUserPrincipal;
+  try {
+    const res = spawnSync(WHOAMI_EXE, ['/user', '/fo', 'csv', '/nh'], { encoding: 'utf8', windowsHide: true, timeout: 3000 });
+    const match = /"(S-1-\d+(?:-\d+)+)"/.exec(res.stdout ?? '');
+    if (res.status === 0 && match?.[1]) {
+      cachedUserPrincipal = `*${match[1]}`;
+      return cachedUserPrincipal;
+    }
+  } catch { /* fall back to os.userInfo */ }
+  const user = userInfo().username;
+  cachedUserPrincipal = user || null;
+  return cachedUserPrincipal;
+}
 
 function ownerGrantArgs(dirPath: string): string[] | null {
-  const user = userInfo().username;
-  if (!user) return null;
-  return [dirPath, '/inheritance:r', '/grant:r', `${user}:(OI)(CI)F`, '*S-1-5-18:(OI)(CI)F'];
+  const principal = currentWindowsPrincipal();
+  if (!principal) return null;
+  return [dirPath, '/inheritance:r', '/grant:r', `${principal}:(OI)(CI)F`, '*S-1-5-18:(OI)(CI)F'];
 }
 
 /**
  * On Windows, POSIX `mode: 0o700` is ignored and new directories inherit parent ACLs (which may include
  * extra local groups such as sandbox accounts). This helper restricts a newly created directory to the
- * current user and SYSTEM via `icacls`. Best effort: never throws if `icacls` is unavailable.
+ * current user SID and SYSTEM via `%SystemRoot%\System32\icacls.exe` (never a bare name in CWD).
  */
 export function restrictDirectoryToOwnerSync(dirPath: string): void {
   if (process.platform !== 'win32') return;
   try {
     const args = ownerGrantArgs(dirPath);
     if (!args) return;
-    spawnSync('icacls', args, {
+    spawnSync(ICACLS_EXE, args, {
       stdio: 'ignore',
       windowsHide: true,
       timeout: 5000,
@@ -31,7 +54,9 @@ export function restrictDirectoryToOwnerDetached(dirPath: string): void {
   try {
     const args = ownerGrantArgs(dirPath);
     if (!args) return;
-    spawn('icacls', args, { detached: true, stdio: 'ignore', windowsHide: true }).unref();
+    const child = spawn(ICACLS_EXE, args, { detached: true, stdio: 'ignore', windowsHide: true });
+    child.on('error', () => undefined);
+    child.unref();
   } catch { /* best effort on hosts without icacls */ }
 }
 
@@ -43,7 +68,7 @@ export function checkWindowsDirectoryAcl(dirPath: string): { safe: boolean; prin
   if (process.platform !== 'win32') return { safe: true, principals: [] };
   try {
     const currentUser = userInfo().username.toLowerCase();
-    const res = spawnSync('icacls', [dirPath], { encoding: 'utf8', windowsHide: true, timeout: 5000 });
+    const res = spawnSync(ICACLS_EXE, [dirPath], { encoding: 'utf8', windowsHide: true, timeout: 5000 });
     if (res.status !== 0 || !res.stdout) return { safe: true, principals: [] };
     const extra: string[] = [];
     const lines = res.stdout.split(/\r?\n/);

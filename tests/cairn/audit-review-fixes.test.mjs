@@ -1,0 +1,221 @@
+// Regression tests for every finding from the Claude Sonnet 5.6 end-to-end review:
+// H1 (planted icacls.exe), H2 (session-start with auto off / protected dir), H3 (non-ASCII uppercase path),
+// M1 (clean-tree fast path after in-place index patch), M2 (repo growing past maxTrackedFiles still patches edits),
+// M3 (tracked files under build/dist or excluded by info/exclude stay indexed), M4 (doctor exits 4 on stale block),
+// plus in-repo CLAUDE.md -> AGENTS.md symlink tolerance and project .claude/settings.json symlink refusal.
+import assert from 'node:assert/strict';
+import { execFileSync, spawnSync } from 'node:child_process';
+import { copyFileSync, existsSync, mkdirSync, mkdtempSync, readFileSync, rmSync, symlinkSync, writeFileSync } from 'node:fs';
+import { tmpdir } from 'node:os';
+import { dirname, join, resolve } from 'node:path';
+import { test } from 'node:test';
+import Database from 'better-sqlite3';
+import { cliFixture } from './cliFixture.mjs';
+import { isolatedHome } from './isolatedHome.mjs';
+
+const BIN = resolve('bin/cairn.mjs');
+const git = (cwd, ...args) => execFileSync('git', ['-c', 'user.name=t', '-c', 'user.email=t@t', '-c', 'core.autocrlf=false', ...args], { cwd, encoding: 'utf8', stdio: ['ignore', 'pipe', 'pipe'] });
+
+test('H1: a planted icacls.exe in the working directory is never executed', { skip: process.platform !== 'win32' && 'Windows-only executable search behavior' }, () => {
+  const work = mkdtempSync(join(tmpdir(), 'cairn-icacls-cwd-'));
+  const home = mkdtempSync(join(tmpdir(), 'cairn-icacls-home-'));
+  try {
+    // Plant a canary icacls.exe (copy of whoami.exe — harmless if ever run, or better, check icacls.cmd / icacls.exe via exit behavior).
+    // Even stronger: copy cmd.exe or write a tiny marker-creating .exe? Using System32\whoami.exe as icacls.exe would fail /inheritance:r
+    // and leave the state dir with inherited ACEs; verify the real System32\icacls.exe ran and restricted the state dir!
+    copyFileSync(join(process.env.SystemRoot, 'System32', 'whoami.exe'), join(work, 'icacls.exe'));
+    const env = { ...process.env, HOME: home, USERPROFILE: home, APPDATA: join(home, 'r'), LOCALAPPDATA: join(home, 'l'), XDG_CONFIG_HOME: join(home, 'c'), XDG_STATE_HOME: join(home, 's'), XDG_CACHE_HOME: join(home, 'k') };
+    const res = spawnSync(process.execPath, [BIN, 'context', 'init'], { cwd: work, env, encoding: 'utf8' });
+    assert.equal(res.status, 0, res.stderr);
+    const stateDir = join(home, 'l', 'weft', 'state');
+    const acl = spawnSync(join(process.env.SystemRoot, 'System32', 'icacls.exe'), [stateDir], { encoding: 'utf8' });
+    assert.equal(acl.status, 0);
+    assert.doesNotMatch(acl.stdout, /CodexSandboxUsers|Everyone|BUILTIN\\Users/i, 'real System32 icacls.exe must have restricted the state dir');
+  } finally {
+    rmSync(work, { recursive: true, force: true, maxRetries: 30, retryDelay: 200 });
+    rmSync(home, { recursive: true, force: true, maxRetries: 30, retryDelay: 200 });
+  }
+});
+
+test('H2: session-start still injects context for registered repos when autoOnboard is off or repo is in TEMP', () => {
+  const { home, cli, remove } = isolatedHome('h2-session');
+  const tempRepo = mkdtempSync(join(tmpdir(), 'cairn-h2-temp-'));
+  try {
+    git(tempRepo, 'init', '-q', '-b', 'main');
+    writeFileSync(join(tempRepo, 'a.js'), 'export const a = 1;\n');
+    git(tempRepo, 'add', '-A');
+    git(tempRepo, 'commit', '-q', '-m', 'init');
+    assert.equal(cli(['init']).status, 0);
+    assert.equal(cli(['hook', 'maintenance']).status, 0);
+    assert.equal(cli(['repos', 'register', tempRepo]).status, 0);
+
+    // Explicitly registered repo inside TEMP (protected dir) still gets session-start output.
+    const inTemp = cli(['hook', 'session-start'], { cwd: tempRepo, input: '{}' });
+    assert.equal(inTemp.status, 0, inTemp.stderr);
+    assert.match(inTemp.stdout, /Repo cairn-h2-temp-/);
+
+    // Turning auto-onboarding off must not silence session-start for already-registered repos.
+    assert.equal(cli(['auto', 'off']).status, 0);
+    const withAutoOff = cli(['hook', 'session-start'], { cwd: tempRepo, input: '{}' });
+    assert.equal(withAutoOff.status, 0, withAutoOff.stderr);
+    assert.match(withAutoOff.stdout, /Repo cairn-h2-temp-/);
+  } finally {
+    remove();
+    rmSync(tempRepo, { recursive: true, force: true, maxRetries: 30, retryDelay: 200 });
+  }
+});
+
+test('H3: hooks find registered repositories whose paths contain non-ASCII uppercase characters', () => {
+  const { home, cli, remove } = isolatedHome('h3-unicode');
+  try {
+    const repo = join(home, 'Émile-proj');
+    mkdirSync(repo, { recursive: true });
+    git(repo, 'init', '-q', '-b', 'main');
+    writeFileSync(join(repo, 'invoice.js'), 'export function computeUnicodeTotal() { return 7; }\n');
+    git(repo, 'add', '-A');
+    git(repo, 'commit', '-q', '-m', 'init');
+    assert.equal(cli(['init']).status, 0);
+    assert.equal(cli(['hook', 'maintenance']).status, 0);
+    assert.equal(cli(['repos', 'register', repo]).status, 0);
+    assert.equal(cli(['index'], { cwd: repo }).status, 0);
+
+    const promptOut = cli(['hook', 'user-prompt-submit'], { cwd: repo, input: JSON.stringify({ cwd: repo, prompt: 'Where is computeUnicodeTotal implemented?' }) });
+    assert.equal(promptOut.status, 0, promptOut.stderr);
+    assert.match(promptOut.stdout, /invoice\.js:1.*computeUnicodeTotal/);
+
+    const startOut = cli(['hook', 'session-start'], { cwd: repo, input: '{}' });
+    assert.equal(startOut.status, 0, startOut.stderr);
+    assert.match(startOut.stdout, /Repo Émile-proj \|/);
+  } finally { remove(); }
+});
+
+test('M1: clean-tree fast path does not serve stale results after edit -> context index -> revert', () => {
+  const files = {};
+  for (let i = 0; i < 510; i++) files[`src/m${i}.js`] = `export const v${i} = ${i};\n`;
+  files['src/target.js'] = 'export function originalCleanNeedle() { return 1; }\n';
+  const fx = cliFixture('m1-clean-fastpath', files);
+  try {
+    fx.git('add', '-A');
+    fx.git('commit', '-q', '-m', 'initial 511 files');
+    fx.json(['repos', 'register', fx.repo]);
+    fx.json(['index']);
+    // Confirm initial clean index has originalCleanNeedle and git_clean = 1.
+    assert.equal(fx.json(['search', 'originalCleanNeedle', '--exact']).data.length, 1);
+    // Edit in place, run `context index` (which patches small changes in place), then revert to HEAD.
+    writeFileSync(join(fx.repo, 'src', 'target.js'), 'export function editedTemporaryNeedle() { return 2; }\n');
+    fx.json(['index']);
+    assert.equal(fx.json(['search', 'editedTemporaryNeedle', '--exact']).data.length, 1);
+    fx.git('checkout', '--', 'src/target.js');
+    // Now working tree is clean at HEAD again: search must NOT return editedTemporaryNeedle!
+    assert.equal(fx.json(['search', 'editedTemporaryNeedle', '--exact']).data.length, 0);
+    assert.equal(fx.json(['search', 'originalCleanNeedle', '--exact']).data.length, 1);
+  } finally { fx.cleanup(); }
+});
+
+test('M2: a repo that grows past maxTrackedFiles still patches edits to already-indexed files', () => {
+  const { home, cli, configDir, remove } = isolatedHome('m2-overlimit-patch');
+  try {
+    const repo = join(home, 'grow-repo');
+    mkdirSync(repo, { recursive: true });
+    git(repo, 'init', '-q', '-b', 'main');
+    writeFileSync(join(repo, 'a.js'), 'export function beforeGrowNeedle() { return 1; }\n');
+    writeFileSync(join(repo, 'b.js'), 'export const b = 2;\n');
+    assert.equal(cli(['init']).status, 0);
+    assert.equal(cli(['hook', 'maintenance']).status, 0);
+    assert.equal(cli(['repos', 'register', repo]).status, 0);
+    assert.equal(cli(['index'], { cwd: repo }).status, 0);
+
+    // Lower maxTrackedFiles to 3 and add 5 new untracked files plus edit existing a.js.
+    mkdirSync(configDir, { recursive: true });
+    writeFileSync(join(configDir, 'config.json'), JSON.stringify({ version: 1, autoOnboard: true, maxTrackedFiles: 3 }));
+    for (let i = 0; i < 5; i++) writeFileSync(join(repo, `extra${i}.js`), `export const e${i} = ${i};\n`);
+    writeFileSync(join(repo, 'a.js'), 'export function afterGrowNeedle() { return 99; }\n');
+
+    const res = JSON.parse(cli(['search', 'afterGrowNeedle', '--exact', '--json'], { cwd: repo }).stdout);
+    assert.equal(res.ok, true);
+    assert.equal(res.data.length, 1, 'edited file must be patched even when repo grew past maxTrackedFiles');
+    assert.equal(res.data[0].path, 'a.js');
+    assert.ok(res.warnings.some((w) => /more than 3 tracked files/.test(w)), JSON.stringify(res.warnings));
+  } finally { remove(); }
+});
+
+test('M3: git-tracked files under build/, dist/, or info/exclude remain indexed', () => {
+  const fx = cliFixture('m3-tracked-parity', {
+    'src/app.js': 'export const appVal = 1;\n',
+    'build/tool.js': 'export function trackedBuildTool() { return 1; }\n',
+    'dist/kept.js': 'export function trackedDistKept() { return 2; }\n',
+    'excluded-but-tracked.js': 'export function trackedDespiteExclude() { return 3; }\n',
+    'excluded-untracked.js': 'export function untrackedExcluded() { return 4; }\n',
+  });
+  try {
+    fx.git('add', 'src/app.js', 'build/tool.js', 'dist/kept.js', 'excluded-but-tracked.js');
+    fx.git('commit', '-q', '-m', 'track build, dist, and excluded file');
+    writeFileSync(join(fx.repo, '.git', 'info', 'exclude'), 'excluded-but-tracked.js\nexcluded-untracked.js\n');
+    fx.json(['search', 'trackedBuildTool']);
+    assert.equal(fx.json(['search', 'trackedBuildTool', '--exact']).data.length, 1);
+    assert.equal(fx.json(['search', 'trackedDistKept', '--exact']).data.length, 1);
+    assert.equal(fx.json(['search', 'trackedDespiteExclude', '--exact']).data.length, 1);
+    assert.equal(fx.json(['search', 'untrackedExcluded', '--exact']).data.length, 0);
+  } finally { fx.cleanup(); }
+});
+
+test('M4: doctor exits 4 when an instruction block is stale even if another harness is installed', () => {
+  const { home, cli, remove } = isolatedHome('m4-stale-doctor');
+  try {
+    mkdirSync(join(home, '.codex'), { recursive: true });
+    assert.equal(cli(['init']).status, 0);
+    assert.equal(cli(['setup', '--harness', 'claude-code,codex']).status, 0);
+    assert.equal(cli(['doctor']).status, 0);
+
+    // Drift codex AGENTS.md while claude-code CLAUDE.md stays current.
+    const codexAgents = join(home, '.codex', 'AGENTS.md');
+    writeFileSync(codexAgents, readFileSync(codexAgents, 'utf8').replace('BEGIN WEFT MANAGED BLOCK -->\n', 'BEGIN WEFT MANAGED BLOCK -->\nold line\n'));
+    const doc = cli(['doctor', '--json']);
+    assert.equal(doc.status, 4, 'stale codex block must cause doctor to exit 4');
+    const parsed = JSON.parse(doc.stdout);
+    assert.equal(parsed.data.integrations.find((i) => i.id === 'codex instructions').status, 'stale');
+  } finally { remove(); }
+});
+
+test('in-repo CLAUDE.md -> AGENTS.md symlink is skipped cleanly while project .claude/settings.json symlink is refused', (t) => {
+  const fx = cliFixture('repo-symlink-cases', { 'src/a.js': 'export const a = 1;\n' });
+  const outside = mkdtempSync(join(tmpdir(), 'cairn-settings-out-'));
+  try {
+    writeFileSync(join(fx.repo, 'AGENTS.md'), '# Repo notes\n');
+    try { symlinkSync(join(fx.repo, 'AGENTS.md'), join(fx.repo, 'CLAUDE.md'), 'file'); }
+    catch (error) {
+      if (error.code === 'EPERM') { t.skip('creating symlinks needs privileges on this machine'); return; }
+      throw error;
+    }
+    const sync = fx.run(['instructions', 'sync']);
+    assert.equal(sync.code, 0, sync.err);
+    assert.match(readFileSync(join(fx.repo, 'AGENTS.md'), 'utf8'), /BEGIN WEFT MANAGED BLOCK/);
+
+    // Project-local .claude/settings.json symlink pointing outside repo must be refused.
+    const externalSettings = join(outside, 'settings.json');
+    writeFileSync(externalSettings, '{}\n');
+    mkdirSync(join(fx.repo, '.claude'), { recursive: true });
+    symlinkSync(externalSettings, join(fx.repo, '.claude', 'settings.json'), 'file');
+    const install = fx.run(['hooks', 'install']);
+    assert.notEqual(install.code, 0);
+    assert.match(install.err, /symlinked project settings/i);
+    assert.equal(readFileSync(externalSettings, 'utf8'), '{}\n');
+  } finally {
+    fx.cleanup();
+    rmSync(outside, { recursive: true, force: true, maxRetries: 30, retryDelay: 200 });
+  }
+});
+
+test('health refreshes stale index before counting TODOs', () => {
+  const fx = cliFixture('health-refresh', { 'src/a.js': 'export const clean = 1;\n' });
+  try {
+    fx.git('add', '-A');
+    fx.git('commit', '-q', '-m', 'init');
+    fx.json(['repos', 'register', fx.repo]);
+    fx.json(['index']);
+    assert.equal(fx.json(['health']).data.todoCount, 0);
+    writeFileSync(join(fx.repo, 'src', 'a.js'), '// TODO: fix this\nexport const clean = 2;\n');
+    const report = JSON.parse(fx.run(['health', '--json']).out).data;
+    assert.equal(report.todoCount, 1);
+  } finally { fx.cleanup(); }
+});

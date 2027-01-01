@@ -1,9 +1,9 @@
 import { existsSync } from 'node:fs';
-import { appendFile, mkdir, readFile, rename, stat, writeFile } from 'node:fs/promises';
+import { appendFile, lstat, mkdir, readFile, realpath, rename, stat, writeFile } from 'node:fs/promises';
 import { spawn } from 'node:child_process';
 import { createHash } from 'node:crypto';
 import { homedir } from 'node:os';
-import { join, resolve } from 'node:path';
+import { dirname, isAbsolute, join, relative, resolve } from 'node:path';
 import { getUserPaths } from '../config/paths.js';
 import { writeAtomic } from '../core/atomicWrite.js';
 import { HOOK_BUSY_TIMEOUT_MS, openDatabase } from '../storage/db.js';
@@ -56,7 +56,7 @@ const realGitState: GitState = (() => {
   };
   return async (root, kind) => { const state = await load(root); return kind === 'head' ? state?.head ?? null : state?.status ?? null; };
 })();
-const normPath = (p: string) => resolve(p).replace(/\\/g, '/').toLowerCase();
+const slashPath = (p: string) => resolve(p).replace(/\\/g, '/');
 
 // Starts the memoised git call now so it runs while the caller opens the database and checks onboarding.
 export function prefetchGitState(cwd: string, stateDir?: string): void {
@@ -70,10 +70,19 @@ export function hookDatabase(stateDir: string): Database.Database {
   catch (error) { db.close(); throw error; }
 }
 export function repoFor(db: Database.Database, cwd: string) {
-  const raw = normPath(cwd);
-  const canonical = normPath(canonicalizePathSync(cwd));
-  return db.prepare('SELECT id, root_path AS rootPath, display_name AS name FROM repositories WHERE lower(root_path) = ? OR lower(root_path) = ? LIMIT 1')
+  // Compare with SQLite lower() on both sides so non-ASCII capitals (e.g. É) are not lowercased only on the JS side.
+  const raw = slashPath(cwd);
+  const canonical = slashPath(canonicalizePathSync(cwd));
+  const hit = db.prepare('SELECT id, root_path AS rootPath, display_name AS name FROM repositories WHERE lower(root_path) = lower(?) OR lower(root_path) = lower(?) LIMIT 1')
     .get(raw, canonical) as { id: string; rootPath: string; name: string } | undefined;
+  if (hit) return hit;
+  // Fallback for non-ASCII case differences on case-insensitive filesystems.
+  const rawFold = raw.toLowerCase(), canonicalFold = canonical.toLowerCase();
+  const rows = db.prepare('SELECT id, root_path AS rootPath, display_name AS name FROM repositories').all() as Array<{ id: string; rootPath: string; name: string }>;
+  return rows.find((repo) => {
+    const folded = slashPath(repo.rootPath).toLowerCase();
+    return folded === rawFold || folded === canonicalFold;
+  });
 }
 function latestTask(db: Database.Database, repoId: string) {
   return db.prepare("SELECT id, title FROM tasks WHERE repo_id = ? AND status = 'active' ORDER BY updated_at DESC LIMIT 1").get(repoId) as { id: string; title: string } | undefined;
@@ -221,8 +230,23 @@ export async function readSettingsText(path: string): Promise<string | undefined
   try { return (await readFile(path, 'utf8')).replace(/^\uFEFF/, ''); }
   catch (error) { if ((error as NodeJS.ErrnoException).code === 'ENOENT') return undefined; throw error; }
 }
+async function assertConfinedProjectSettings(settingsPath: string, projectRoot: string): Promise<void> {
+  const info = await lstat(settingsPath).catch((error: NodeJS.ErrnoException) => (error.code === 'ENOENT' ? undefined : Promise.reject(error)));
+  if (info?.isSymbolicLink()) throw new Error(`Refusing to modify ${settingsPath}: symlinked project settings files are not followed.`);
+  const realRoot = await realpath(resolve(projectRoot));
+  const parent = dirname(resolve(settingsPath));
+  const parentInfo = await lstat(parent).catch((error: NodeJS.ErrnoException) => (error.code === 'ENOENT' ? undefined : Promise.reject(error)));
+  if (parentInfo?.isSymbolicLink()) throw new Error(`Refusing to modify ${settingsPath}: symlinked .claude directory inside a repository is not followed.`);
+  if (parentInfo) {
+    const rel = relative(realRoot, await realpath(parent));
+    if (rel.startsWith('..') || isAbsolute(rel)) throw new Error(`Refusing to modify ${settingsPath}: resolved path leaves repository ${realRoot}.`);
+  }
+}
+
 export async function installClaudeHooks(options: { projectRoot?: string; home?: string; global?: boolean; dryRun?: boolean; bin?: string; toolHints?: boolean } = {}) {
-  const path = options.global ? join(options.home ?? homedir(), '.claude', 'settings.json') : join(options.projectRoot ?? process.cwd(), '.claude', 'settings.json');
+  const projectRoot = options.projectRoot ?? process.cwd();
+  const path = options.global ? join(options.home ?? homedir(), '.claude', 'settings.json') : join(projectRoot, '.claude', 'settings.json');
+  if (!options.global) await assertConfinedProjectSettings(path, projectRoot);
   const before = await readSettingsText(path);
   const settings = before === undefined ? {} : JSON.parse(before) as Settings;
   const updated: Settings = { ...settings, hooks: { ...settings.hooks } };
@@ -239,7 +263,9 @@ export async function installClaudeHooks(options: { projectRoot?: string; home?:
 }
 
 export async function uninstallClaudeHooks(options: { projectRoot?: string; home?: string; global?: boolean; dryRun?: boolean } = {}) {
-  const path = options.global ? join(options.home ?? homedir(), '.claude', 'settings.json') : join(options.projectRoot ?? process.cwd(), '.claude', 'settings.json');
+  const projectRoot = options.projectRoot ?? process.cwd();
+  const path = options.global ? join(options.home ?? homedir(), '.claude', 'settings.json') : join(projectRoot, '.claude', 'settings.json');
+  if (!options.global) await assertConfinedProjectSettings(path, projectRoot);
   const before = await readSettingsText(path);
   if (before === undefined) return { path, modified: false };
   const settings = JSON.parse(before) as Settings;

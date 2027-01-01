@@ -366,6 +366,8 @@ function pathsMentioning(db: Database.Database, repoId: string, generationId: nu
  *   Otherwise the files that mention the name are recomputed.
  */
 export function applyIndexChanges(db: Database.Database, repoId: string, generationId: number, changes: Array<{ path: string; file: CandidateFile | null; oldId?: number }>, removedIds: number[], now: string): void {
+  // Any in-place patch invalidates the clean-tree fast-path snapshot so subsequent lookups stat changed files (M1).
+  db.prepare('UPDATE repo_index_state SET git_clean = 0 WHERE repo_id = ?').run(repoId);
   const pathOf = db.prepare('SELECT path FROM files WHERE id = ?');
   const incomingTo = db.prepare(`SELECT e.source_symbol_id AS sourceId, sf.path AS sourcePath, e.target_symbol_id AS targetId, e.target_text AS targetText, e.kind, e.confidence
     FROM symbols t JOIN edges e ON e.target_symbol_id = t.id JOIN symbols s ON s.id = e.source_symbol_id JOIN files sf ON sf.id = s.file_id WHERE t.file_id = ?`);

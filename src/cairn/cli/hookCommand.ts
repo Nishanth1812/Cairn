@@ -72,7 +72,7 @@ export async function runHookCommand(event: string | undefined): Promise<{ code:
         const sharedDb = 'db' in onboarded ? onboarded.db : undefined;
         const sharedRepo = 'id' in onboarded && 'rootPath' in onboarded && 'name' in onboarded ? { id: onboarded.id, rootPath: onboarded.rootPath, name: onboarded.name } : undefined;
         try {
-          if ('reason' in onboarded && (onboarded.reason === 'disabled' || onboarded.reason === 'protected')) return '';
+          // Even when auto-onboarding is disabled or the folder is protected (e.g. TEMP), an explicitly registered repo still gets session-start context.
           const context = await runSessionStartHook({ stateDir, disableDetachedIndex: true, budgetMs: remainingBudget(), db: sharedDb, repo: sharedRepo });
           // Due at most once a day, and started detached: the hook itself never waits for maintenance.
           (await import('../storage/maintenance.js')).startMaintenanceIfDue(stateDir);

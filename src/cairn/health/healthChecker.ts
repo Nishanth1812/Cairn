@@ -2,6 +2,7 @@ import { readFile } from 'node:fs/promises';
 import { join } from 'node:path';
 import type Database from 'better-sqlite3';
 import { getUnmergedBranches, getWorkingTreeStatus, runGit } from '../core/gitstate/gitRunner.js';
+import { refreshIndex } from '../indexer/refresh.js';
 import { walkRepository } from '../indexer/walker.js';
 
 export interface StaleBranch { name: string; lastCommitAt: string; daysSinceCommit: number }
@@ -43,6 +44,9 @@ function indexedTodoCount(db: Database.Database, repoId: string): number | null 
 }
 
 export async function checkRepoHealth(repoRoot: string, db?: Database.Database, repoId?: string): Promise<HealthReport> {
+  if (db && repoId) {
+    try { await refreshIndex(db, repoId, repoRoot, { reindex: true }); } catch { /* fall back to disk walk if index is busy */ }
+  }
   const indexedTodos = db && repoId ? indexedTodoCount(db, repoId) : null;
   const [unmergedBranches, workingTree, files] = await Promise.all([
     getUnmergedBranches(repoRoot),

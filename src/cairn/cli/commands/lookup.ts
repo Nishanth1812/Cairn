@@ -86,7 +86,13 @@ export async function runLookupCommand(args: string[], compactOutput = false): P
     indexingNotices.push(...skipped);
     const refreshStarted = performance.now();
     for (const repo of repos) {
-      try { await refreshIndex(db, repo.id, repo.root_path, { reindex: true, maxFiles: maxTrackedFiles }); }
+      try {
+        await refreshIndex(db, repo.id, repo.root_path, {
+          reindex: true,
+          maxFiles: maxTrackedFiles,
+          onNotice: (message) => indexingNotices.push(`${repo.display_name}: ${message} Raise maxTrackedFiles in ${join(paths.config, 'config.json')} and retry.`),
+        });
+      }
       catch (error) {
         if (error instanceof FileLimitExceeded) {
           indexingNotices.push(`${repo.display_name}: ${error.message} Raise maxTrackedFiles in ${join(paths.config, 'config.json')} and retry.`);

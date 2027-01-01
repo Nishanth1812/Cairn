@@ -85,8 +85,13 @@ export async function runSetupDoctorCommand(args: string[], compactOutput = fals
     const home = process.env.HOME ?? process.env.USERPROFILE ?? process.cwd();
     if (preflight.integrity !== 'ok' && !preflight.backup && preflight.integrity !== 'missing') {
       const integrations = await checkIntegrations(home);
+      const isBusy = /^unreadable \(SQLITE_(?:BUSY|LOCKED)/.test(preflight.integrity);
+      const code = isBusy ? 1 : 6;
+      const status = isBusy ? 'error' : 'integrity_violation';
       const data = { node: process.version, database: preflight.integrity, databaseSizeBytes: preflight.sizeBytes, repositories: null, cairnOnPath: onPath, weftOnPath: onPath, integrations };
-      const warnings = [`SQLite quick_check: ${preflight.integrity}`, 'Run `cairn context doctor --repair --yes` to move the damaged database aside and create a fresh one.'];
+      const warnings = isBusy
+        ? [`SQLite database is busy (${preflight.integrity}); retry after other Cairn operations finish.`]
+        : [`SQLite quick_check: ${preflight.integrity}`, 'Run `cairn context doctor --repair --yes` to move the damaged database aside and create a fresh one.'];
       if (compactOutput) {
         const lines = [
           `node: ${process.version}`,
@@ -94,9 +99,9 @@ export async function runSetupDoctorCommand(args: string[], compactOutput = fals
           `cairn on PATH: ${onPath ? 'yes' : 'no'}`,
           ...integrations.map((item) => `${item.id}: ${item.status}${item.detail ? ` (${item.detail})` : ''}${item.fix ? `; fix: ${item.fix}` : ''}`),
         ];
-        return { code: 6, status: 'integrity_violation', data: lines.join('\n'), warnings };
+        return { code, status, data: lines.join('\n'), warnings };
       }
-      return { code: 6, status: 'integrity_violation', data, warnings };
+      return { code, status, data, warnings };
     }
     const db = database(false);
     try {

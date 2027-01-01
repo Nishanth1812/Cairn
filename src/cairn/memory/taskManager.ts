@@ -71,32 +71,32 @@ export function mergeHookDecisions(existingDecisions: string[], detailsJson: str
 }
 
 export function saveCheckpoint(db: Database.Database, input: CheckpointInput): Checkpoint {
-  const previousRow = db.prepare('SELECT payload_json AS payloadJson, revision FROM checkpoints WHERE task_id = ? ORDER BY created_at DESC, rowid DESC LIMIT 1').get(input.taskId) as { payloadJson: string; revision: string | null } | undefined;
-  const existing = previousRow ? JSON.parse(previousRow.payloadJson) as Partial<Checkpoint> : undefined;
-  const merged = {
-    taskId: input.taskId,
-    workingTreeFingerprint: input.workingTreeFingerprint,
-    objective: input.objective ?? existing?.objective ?? '',
-    status: input.status ?? existing?.status ?? 'active',
-    findings: input.findings ?? existing?.findings ?? [],
-    decisions: input.decisions ?? existing?.decisions ?? [],
-    verification: input.verification ?? existing?.verification ?? [],
-    nextAction: input.nextAction ?? existing?.nextAction ?? '',
-    ...(input.revision !== undefined ? { revision: input.revision } : existing?.revision !== undefined ? { revision: existing.revision } : previousRow?.revision ? { revision: previousRow.revision } : {}),
-    ...(input.importedNotePayload !== undefined ? { importedNotePayload: input.importedNotePayload } : existing?.importedNotePayload !== undefined ? { importedNotePayload: existing.importedNotePayload } : {}),
-    verificationRecords: [...(input.verificationRecords ?? existing?.verificationRecords ?? [])].slice(-5),
-  };
-  const payload = redactDeep(merged);
-  const checkpoint: Checkpoint = { ...payload, id: randomUUID(), schemaVersion: 1, createdAt: now() };
-  db.transaction(() => {
+  return db.transaction(() => {
+    const previousRow = db.prepare('SELECT payload_json AS payloadJson, revision FROM checkpoints WHERE task_id = ? ORDER BY created_at DESC, rowid DESC LIMIT 1').get(input.taskId) as { payloadJson: string; revision: string | null } | undefined;
+    const existing = previousRow ? JSON.parse(previousRow.payloadJson) as Partial<Checkpoint> : undefined;
+    const merged = {
+      taskId: input.taskId,
+      workingTreeFingerprint: input.workingTreeFingerprint,
+      objective: input.objective ?? existing?.objective ?? '',
+      status: input.status ?? existing?.status ?? 'active',
+      findings: input.findings ?? existing?.findings ?? [],
+      decisions: input.decisions ?? existing?.decisions ?? [],
+      verification: input.verification ?? existing?.verification ?? [],
+      nextAction: input.nextAction ?? existing?.nextAction ?? '',
+      ...(input.revision !== undefined ? { revision: input.revision } : existing?.revision !== undefined ? { revision: existing.revision } : previousRow?.revision ? { revision: previousRow.revision } : {}),
+      ...(input.importedNotePayload !== undefined ? { importedNotePayload: input.importedNotePayload } : existing?.importedNotePayload !== undefined ? { importedNotePayload: existing.importedNotePayload } : {}),
+      verificationRecords: [...(input.verificationRecords ?? existing?.verificationRecords ?? [])].slice(-5),
+    };
+    const payload = redactDeep(merged);
+    const checkpoint: Checkpoint = { ...payload, id: randomUUID(), schemaVersion: 1, createdAt: now() };
     db.prepare(`INSERT INTO checkpoints (id, task_id, schema_version, revision, working_tree_fingerprint, payload_json, created_at)
       VALUES (?, ?, ?, ?, ?, ?, ?)`).run(
       checkpoint.id, checkpoint.taskId, checkpoint.schemaVersion, checkpoint.revision ?? null,
       checkpoint.workingTreeFingerprint, JSON.stringify(payload), checkpoint.createdAt,
     );
     db.prepare('UPDATE tasks SET status = ?, updated_at = ? WHERE id = ?').run(payload.status, checkpoint.createdAt, input.taskId);
+    return checkpoint;
   }).immediate();
-  return checkpoint;
 }
 
 export function recordVerification(db: Database.Database, taskId: string, record: VerificationRecord): void {

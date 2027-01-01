@@ -78,18 +78,23 @@ export async function ensureRepoOnboarded(cwd: string, options: { stateDir?: str
 export async function indexWithinLimit(root: string, limit: number, db: ReturnType<typeof openDatabase>, repoId: string) {
   let note: string | null = null;
   try {
-    const { stdout, stderr, exitCode } = await runGit(root, ['ls-files', '-z', '--cached', '--others', '--exclude-standard'], { timeoutMs: FILE_COUNT_TIMEOUT_MS, maxBufferBytes: 64 * 1024 * 1024 });
-    if (exitCode !== 0) throw new Error(stderr.trim().split('\n')[0] || `git ls-files exited with code ${exitCode}`);
+    const [trackedRes, untrackedRes] = await Promise.all([
+      runGit(root, ['ls-files', '-z', '--cached'], { timeoutMs: FILE_COUNT_TIMEOUT_MS, maxBufferBytes: 64 * 1024 * 1024 }),
+      runGit(root, ['ls-files', '-z', '--others', '--exclude-standard'], { timeoutMs: FILE_COUNT_TIMEOUT_MS, maxBufferBytes: 64 * 1024 * 1024 }),
+    ]);
+    if (trackedRes.exitCode !== 0) throw new Error(trackedRes.stderr.trim().split('\n')[0] || `git ls-files exited with code ${trackedRes.exitCode}`);
+    if (untrackedRes.exitCode !== 0) throw new Error(untrackedRes.stderr.trim().split('\n')[0] || `git ls-files exited with code ${untrackedRes.exitCode}`);
     const seen = new Set<string>();
-    for (const file of stdout.split('\0')) {
-      if (!file) continue;
+    const add = (file: string, isTracked: boolean) => {
+      if (!file) return;
       const normalized = file.replace(/\\/g, '/');
-      if (normalized === '.gitignore' || normalized.endsWith('/.gitignore')) continue;
-      if (shouldExcludePath(normalized) || isExcludedArtifact(basename(normalized))) continue;
-      if (normalized.startsWith('node_modules/') || normalized.includes('/node_modules/') || normalized.startsWith('dist/') || normalized.startsWith('build/')) continue;
+      if (normalized === '.gitignore' || normalized.endsWith('/.gitignore')) return;
+      if (shouldExcludePath(normalized) || isExcludedArtifact(basename(normalized))) return;
+      if (!isTracked && (normalized.startsWith('node_modules/') || normalized.includes('/node_modules/') || normalized.startsWith('dist/') || normalized.startsWith('build/'))) return;
       seen.add(normalized);
-      if (seen.size > limit) break;
-    }
+    };
+    for (const file of trackedRes.stdout.split('\0')) { add(file, true); if (seen.size > limit) break; }
+    if (seen.size <= limit) for (const file of untrackedRes.stdout.split('\0')) { add(file, false); if (seen.size > limit) break; }
     if (seen.size > limit) note = `Index skipped: repository has more than ${limit} tracked files (limit ${limit}).`;
   } catch (error) { note = `Index skipped: files could not be counted (${(error as NodeJS.ErrnoException).code === 'ENOENT' ? 'git was not found on PATH' : (error as Error).message}).`; }
   db.prepare('UPDATE repositories SET config_json = json_set(config_json, \'$.weftOnboardingNote\', ?) WHERE id = ?').run(note, repoId);

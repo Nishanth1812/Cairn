@@ -111,6 +111,7 @@ interface BuildInput {
   usageNote: string;
   started: number;
   home: string;
+  explicitHome?: boolean;
 }
 
 const zeroUsage = (): UsageTotals => ({ inputTokens: 0, outputTokens: 0, cacheReadTokens: 0, cacheCreationTokens: 0 });
@@ -230,7 +231,7 @@ function buildReport(input: BuildInput): AuditReport {
     for (const sample of summary.largeOutputs.slice(0, 2)) largeSamples.push({ tool: sample.tool, target: clipTarget(sample.target), chars: sample.chars });
   }
 
-  const inventory = hostCoverage(input.home).find((entry) => entry.id === input.host);
+  const inventory = hostCoverage(input.home, { ignoreEnv: input.explicitHome }).find((entry) => entry.id === input.host);
   if (!inventory) throw new DataError('Host coverage table failed to load.');
   return {
     host: input.host,
@@ -337,6 +338,7 @@ async function runClaudeAudit(options: AuditOptions, maxSessions: number, starte
     usageNote: 'Token counts are taken verbatim per assistant message when the host records usage, and summed per model; sessions without usage are estimated and separately flagged.',
     started,
     home: options.home,
+    explicitHome: options.explicitHome,
   });
   if (!options.perSession) return report;
   return { ...report, sessions: sessions.map((session) => ({ sessionId: session.sessionId, project: session.project, nativeSearchCalls: session.nativeSearchCalls ?? 0, largeOutputCount: session.largeOutputCount })) };
@@ -409,6 +411,7 @@ async function runCodexAudit(options: AuditOptions, maxSessions: number, started
     usageNote: 'Token counts are the latest cumulative snapshot per session, never a sum of snapshots; per-response deltas only attribute them to models and are summed per model.',
     started,
     home: options.home,
+    explicitHome: options.explicitHome,
   });
 }
 
@@ -457,6 +460,7 @@ async function runOpenCodeAudit(options: AuditOptions, maxSessions: number, star
     usageNote: 'Token counts are taken verbatim per assistant message when the host records usage, and summed per model; sessions without usage are estimated and separately flagged.',
     started,
     home: options.home,
+    explicitHome: options.explicitHome,
   });
 }
 

@@ -1,5 +1,5 @@
 import { lstat, readFile, realpath } from 'node:fs/promises';
-import { dirname, isAbsolute, relative, resolve } from 'node:path';
+import { basename, dirname, isAbsolute, relative, resolve } from 'node:path';
 import { writeAtomic } from '../core/atomicWrite.js';
 
 export const BEGIN_MANAGED_BLOCK = '<!-- BEGIN WEFT MANAGED BLOCK -->';
@@ -27,24 +27,39 @@ export class DamagedMarkers extends Error {
   }
 }
 
-async function assertConfinedTarget(targetPath: string, confineToDir: string): Promise<void> {
+const MANAGED_SIBLINGS = new Set(['CLAUDE.md', 'AGENTS.md']);
+
+async function checkConfinedTarget(targetPath: string, confineToDir: string): Promise<'ok' | 'skip-managed-sibling'> {
+  const realRoot = await realpath(resolve(confineToDir));
   const info = await lstat(targetPath).catch((error: NodeJS.ErrnoException) => {
     if (error.code === 'ENOENT') return undefined;
     throw error;
   });
   if (info?.isSymbolicLink()) {
+    // Allow the common in-repo `CLAUDE.md -> AGENTS.md` symlink by skipping the link itself when its target
+    // is a sibling managed instruction file inside the same repository; refuse all other repo symlinks.
+    const realTarget = await realpath(resolve(targetPath)).catch(() => undefined);
+    if (realTarget) {
+      const targetRel = relative(realRoot, realTarget);
+      if (!targetRel.startsWith('..') && !isAbsolute(targetRel) && dirname(realTarget) === realRoot && MANAGED_SIBLINGS.has(basename(realTarget))) {
+        return 'skip-managed-sibling';
+      }
+    }
     throw new Error(`Refusing to modify ${targetPath}: symlinked instruction files inside a repository are not followed.`);
   }
-  const realRoot = await realpath(resolve(confineToDir));
   const realParent = await realpath(dirname(resolve(targetPath)));
   const rel = relative(realRoot, realParent);
   if (rel.startsWith('..') || isAbsolute(rel)) {
     throw new Error(`Refusing to modify ${targetPath}: resolved path leaves repository ${realRoot}.`);
   }
+  return 'ok';
 }
 
-export async function syncInstructions(targetPath: string, managedContent: string, dryRun = false, options: { confineToDir?: string } = {}): Promise<{ modified: boolean; content: string }> {
-  if (options.confineToDir) await assertConfinedTarget(targetPath, options.confineToDir);
+export async function syncInstructions(targetPath: string, managedContent: string, dryRun = false, options: { confineToDir?: string } = {}): Promise<{ modified: boolean; content: string; skippedSymlink?: boolean }> {
+  if (options.confineToDir) {
+    const confinement = await checkConfinedTarget(targetPath, options.confineToDir);
+    if (confinement === 'skip-managed-sibling') return { modified: false, content: '', skippedSymlink: true };
+  }
   let original: string;
   try { original = await readFile(targetPath, 'utf8'); }
   catch (error) {
@@ -64,7 +79,7 @@ export async function syncInstructions(targetPath: string, managedContent: strin
   return { modified, content };
 }
 
-export async function checkInstructions(targetPath: string, expectedContent: string): Promise<{ matches: boolean; diff?: string; damaged?: boolean }> {
+export async function checkInstructions(targetPath: string, expectedContent: string): Promise<{ matches: boolean; stale?: boolean; diff?: string; damaged?: boolean }> {
   let actual: string;
   try { actual = await readFile(targetPath, 'utf8'); }
   catch (error) {
@@ -79,5 +94,6 @@ export async function checkInstructions(targetPath: string, expectedContent: str
     return { matches: false, diff: error.message, damaged: true };
   }
   const currentBlock = found ? actual.slice(found.start, found.end) : '';
-  return currentBlock === expectedBlock ? { matches: true } : { matches: false, diff: `Expected:\n${expectedBlock}\nActual:\n${currentBlock || '(missing)'}` };
+  if (currentBlock === expectedBlock) return { matches: true };
+  return { matches: false, ...(found ? { stale: true } : {}), diff: `Expected:\n${expectedBlock}\nActual:\n${currentBlock || '(missing)'}` };
 }

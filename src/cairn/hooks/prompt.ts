@@ -4,6 +4,7 @@ import { isAbsolute, relative, resolve, sep } from 'node:path';
 import type Database from 'better-sqlite3';
 import { databasePath, HOOK_BUSY_TIMEOUT_MS, openDatabase } from '../storage/db.js';
 import { hookDatabase, hookGitRoot, logHookFailure, plain, repoFor } from './claude.js';
+import { canonicalizePathSync } from '../core/gitstate/gitRoot.js';
 import { estimateTokens } from '../core/estimate/tokenEstimator.js';
 import { redactSafe } from '../core/security/redactor.js';
 import { recordToolCall } from '../telemetry/toolCalls.js';
@@ -195,7 +196,8 @@ export async function runReadNudge(options: { cwd?: string; stateDir: string; fi
   if (!sweep && !existsSync(databasePath(stateDir))) return '';
   const broad = sweep && await isBroadSweep({ cwd, tool: options.tool, command, filePath: options.filePath, ranged: options.ranged, path: options.path, pattern: options.pattern }, root, whole);
   // Where a Read landed, relative to the repo, so stats can tell whether the agent read a file a lookup returned.
-  const relativeRead = options.tool === 'Read' && options.filePath ? relative(root, resolve(cwd, options.filePath)).split(sep).join('/') : '';
+  // Canonicalize the file path alongside `hookGitRoot` so Windows junctions and symlinked repo paths still match.
+  const relativeRead = options.tool === 'Read' && options.filePath ? relative(root, canonicalizePathSync(resolve(cwd, options.filePath))).split(sep).join('/') : '';
   const readPaths = relativeRead && !relativeRead.startsWith('..') ? [relativeRead] : undefined;
   const term = sweep ? searchedFor(options.tool, command, options.pattern) : undefined;
   let hint = false;
